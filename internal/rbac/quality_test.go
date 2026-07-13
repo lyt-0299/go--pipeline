@@ -50,8 +50,8 @@ func BenchmarkDecisionWithEnvironmentScope(b *testing.B) {
 	})
 	ctx := context.Background()
 	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
+	// Go 1.24+ 的 B.Loop 会管理计时边界，并阻止循环内结果被编译器整体消除。
+	for b.Loop() {
 		decision, err := service.Decide(ctx, 2, "pipeline:read", "environment")
 		if err != nil || !decision.Allowed {
 			b.Fatalf("decision=%#v error=%v", decision, err)

@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -105,8 +106,7 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 		t.Fatalf("submit job status=%d body=%s", jobResponse.Code, jobResponse.Body.String())
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	waitFor(t, 2*time.Second, func() (bool, string) {
 		getRequest := httptest.NewRequest(http.MethodGet, "/api/v1/jobs/1", nil)
 		getRequest.Header.Set("X-User-ID", "2")
 		getResponse := httptest.NewRecorder()
@@ -115,13 +115,10 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 			if !strings.Contains(getResponse.Body.String(), `\"name\":\"test-node-01\"`) {
 				t.Fatalf("job result=%s", getResponse.Body.String())
 			}
-			break
+			return true, getResponse.Body.String()
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("job did not finish: status=%d body=%s", getResponse.Code, getResponse.Body.String())
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return false, fmt.Sprintf("status=%d body=%s", getResponse.Code, getResponse.Body.String())
+	})
 
 	// stage15 不只测 Repository：这里从 HTTP 创建两步流水线，
 	// 启动 Run，再等待后台 Worker 按顺序将两个步骤都推进到 succeeded。
@@ -146,8 +143,7 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 		t.Fatalf("start run status=%d body=%s", startRunResponse.Code, startRunResponse.Body.String())
 	}
 
-	deadline = time.Now().Add(2 * time.Second)
-	for {
+	waitFor(t, 2*time.Second, func() (bool, string) {
 		getRunRequest := httptest.NewRequest(http.MethodGet, "/api/v1/pipeline-runs/1", nil)
 		getRunRequest.Header.Set("X-User-ID", "1")
 		getRunResponse := httptest.NewRecorder()
@@ -159,11 +155,31 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 			if strings.Count(body, `"status":"succeeded"`) != 3 || !strings.Contains(body, `"current_step":2`) {
 				t.Fatalf("pipeline steps did not finish: %s", body)
 			}
-			break
+			return true, body
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("pipeline run did not finish: status=%d body=%s", getRunResponse.Code, body)
+		return false, fmt.Sprintf("status=%d body=%s", getRunResponse.Code, body)
+	})
+}
+
+// waitFor 轮询最终一致状态，但把最长等待时间和失败时最后一次证据统一收口。
+// probe 返回 done=true 表示条件满足；detail 会在超时时进入测试失败信息。
+func waitFor(t *testing.T, timeout time.Duration, probe func() (done bool, detail string)) {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer deadline.Stop()
+	defer ticker.Stop()
+
+	for {
+		done, detail := probe()
+		if done {
+			return
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-deadline.C:
+			t.Fatalf("condition was not met within %s; last observation: %s", timeout, detail)
+		case <-ticker.C:
+			// 下一轮重新调用 probe，不能缓存旧响应。
+		}
 	}
 }
