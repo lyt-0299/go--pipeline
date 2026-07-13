@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
+	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
@@ -30,11 +31,12 @@ type Server struct {
 	rbac   *rbac.Service
 	nodes  *node.Service
 	audit  *audit.Service
+	jobs   *job.Service
 	logger *slog.Logger
 }
 
-func New(rbacService *rbac.Service, nodeService *node.Service, auditService *audit.Service, logger *slog.Logger) *Server {
-	return &Server{rbac: rbacService, nodes: nodeService, audit: auditService, logger: logger}
+func New(rbacService *rbac.Service, nodeService *node.Service, auditService *audit.Service, jobService *job.Service, logger *slog.Logger) *Server {
+	return &Server{rbac: rbacService, nodes: nodeService, audit: auditService, jobs: jobService, logger: logger}
 }
 
 func (s *Server) Router() http.Handler {
@@ -57,6 +59,9 @@ func (s *Server) Router() http.Handler {
 	api.POST("/nodes", s.withAudit("node.create", "node"), s.require("node:write"), s.createNode)
 	api.POST("/nodes/:id/heartbeat", s.require("node:write"), s.heartbeatNode)
 	api.GET("/audit/events", s.require("audit:read"), s.listAuditEvents)
+	api.GET("/jobs", s.require("job:read"), s.listJobs)
+	api.GET("/jobs/:id", s.require("job:read"), s.getJob)
+	api.POST("/jobs", s.withAudit("job.submit", "job"), s.require("job:submit"), s.submitJob)
 	return router
 }
 
@@ -199,14 +204,20 @@ func (s *Server) writeError(c *gin.Context, err error) {
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, audit.ErrInvalidArgument):
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
+	case errors.Is(err, job.ErrInvalidArgument):
+		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, rbac.ErrRoleNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "role not found"
 	case errors.Is(err, node.ErrNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "node not found"
+	case errors.Is(err, job.ErrNotFound):
+		status, code, message = http.StatusNotFound, "NOT_FOUND", "job not found"
 	case errors.Is(err, node.ErrConflict):
 		status, code, message = http.StatusConflict, "CONFLICT", "node already exists"
 	case errors.Is(err, node.ErrForbidden):
 		status, code, message = http.StatusForbidden, "FORBIDDEN", "node access forbidden"
+	case errors.Is(err, job.ErrForbidden):
+		status, code, message = http.StatusForbidden, "FORBIDDEN", "job access forbidden"
 	}
 	if status >= 500 {
 		s.logger.Error("request failed", "error", err)

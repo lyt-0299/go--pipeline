@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
+	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
@@ -91,7 +92,24 @@ func testRouter() http.Handler {
 	rbacService := rbac.NewService(repo)
 	nodeService := node.NewService(&apiNodeRepository{}, rbacService)
 	auditService := audit.NewService(&apiAuditRepository{})
-	return New(rbacService, nodeService, auditService, logger).Router()
+	jobService := job.NewService(&apiJobRepository{}, &apiNodeRepository{}, rbacService)
+	return New(rbacService, nodeService, auditService, jobService, logger).Router()
+}
+
+type apiJobRepository struct{}
+
+func (*apiJobRepository) Create(context.Context, *job.Job) error { return nil }
+func (*apiJobRepository) Get(context.Context, uint) (job.Job, error) {
+	return job.Job{}, job.ErrNotFound
+}
+func (*apiJobRepository) List(context.Context, job.Filter) ([]job.Job, int64, error) {
+	return []job.Job{}, 0, nil
+}
+func (*apiJobRepository) ClaimNext(context.Context, time.Time) (job.Job, error) {
+	return job.Job{}, job.ErrNoJob
+}
+func (*apiJobRepository) Finish(context.Context, uint, string, string, string, time.Time) error {
+	return nil
 }
 
 type apiAuditRepository struct{}

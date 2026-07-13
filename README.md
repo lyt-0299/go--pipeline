@@ -2,7 +2,7 @@
 
 `go-pipeline` 是 Go 运维开发课程的第二个递进项目。Vblog 负责管理端和通用 Web 工程化，本项目负责流水线编排、执行节点、异步任务、Kubernetes 执行、可观测性和 Agent 通信。
 
-## stage12 能做什么
+## stage13 能做什么
 
 - 使用 Gin 提供健康检查和 RBAC API；
 - 使用 GORM + SQLite 保存角色、权限和数据范围；
@@ -11,6 +11,8 @@
 - 接收 Agent 心跳，区分期望状态与观测状态；
 - 为节点创建、范围变更及其失败结果写入不可变审计事件；
 - 按 request_id、actor、action 和 result 查询审计证据；
+- 把 `node.snapshot` 请求持久化为 queued Job，由后台 Worker 认领执行；
+- 查询 queued/running/succeeded/failed 状态和安全结果，不让 HTTP 长连接等待；
 - 使用 `X-User-ID` 模拟已经完成的认证结果；
 - 用 Service 单元测试和完整 HTTP 测试证明 `test` 观察员看不到 `prod` 节点。
 
@@ -84,6 +86,19 @@ curl -sS -H 'X-User-ID: 1' \
 ```
 
 审计事件只保存动作元数据，不保存请求体、响应体、Token 或流水线变量。业务响应完成后若审计写入失败，服务保留原业务结果并输出带 request_id 的错误日志；生产环境还需要为该日志配置告警和补偿链路。
+
+viewer 可以给自己范围内的 test 节点提交异步快照任务：
+
+```bash
+curl -sS -X POST -H 'X-User-ID: 2' -H 'Content-Type: application/json' \
+  -d '{"kind":"node.snapshot","node_id":1}' \
+  http://localhost:8090/api/v1/jobs
+
+curl -sS -H 'X-User-ID: 2' http://localhost:8090/api/v1/jobs/1
+curl -sS -H 'X-User-ID: 2' 'http://localhost:8090/api/v1/jobs?status=succeeded'
+```
+
+提交接口返回 `202 Accepted`，只承诺任务已经持久化，并不代表执行成功。当前单进程 Worker 采用数据库状态条件认领；生产多实例还需要数据库行锁或租约、陈旧 running 回收、重试预算、幂等执行和任务日志分片。
 
 ## 分支路线
 

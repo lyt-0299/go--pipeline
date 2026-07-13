@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"gitee.com/nanchu7653072/go--pipeline/internal/config"
 )
@@ -91,5 +92,34 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 	application.Handler().ServeHTTP(failedAuditResponse, failedAuditRequest)
 	if failedAuditResponse.Code != http.StatusOK || !strings.Contains(failedAuditResponse.Body.String(), `"total":1`) {
 		t.Fatalf("failed audit status=%d body=%s", failedAuditResponse.Code, failedAuditResponse.Body.String())
+	}
+
+	jobRequest := httptest.NewRequest(http.MethodPost, "/api/v1/jobs", bytes.NewBufferString(
+		`{"kind":"node.snapshot","node_id":1}`,
+	))
+	jobRequest.Header.Set("Content-Type", "application/json")
+	jobRequest.Header.Set("X-User-ID", "2")
+	jobResponse := httptest.NewRecorder()
+	application.Handler().ServeHTTP(jobResponse, jobRequest)
+	if jobResponse.Code != http.StatusAccepted {
+		t.Fatalf("submit job status=%d body=%s", jobResponse.Code, jobResponse.Body.String())
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		getRequest := httptest.NewRequest(http.MethodGet, "/api/v1/jobs/1", nil)
+		getRequest.Header.Set("X-User-ID", "2")
+		getResponse := httptest.NewRecorder()
+		application.Handler().ServeHTTP(getResponse, getRequest)
+		if getResponse.Code == http.StatusOK && strings.Contains(getResponse.Body.String(), `"status":"succeeded"`) {
+			if !strings.Contains(getResponse.Body.String(), `\"name\":\"test-node-01\"`) {
+				t.Fatalf("job result=%s", getResponse.Body.String())
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job did not finish: status=%d body=%s", getResponse.Code, getResponse.Body.String())
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
