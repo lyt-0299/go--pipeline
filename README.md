@@ -2,7 +2,7 @@
 
 `go-pipeline` 是 Go 运维开发课程的第二个递进项目。Vblog 负责管理端和通用 Web 工程化，本项目负责流水线编排、执行节点、异步任务、Kubernetes 执行、可观测性和 Agent 通信。
 
-## stage14 能做什么
+## stage15 能做什么
 
 - 使用 Gin 提供健康检查和 RBAC API；
 - 使用 GORM + SQLite 保存角色、权限和数据范围；
@@ -15,6 +15,9 @@
 - 查询 queued/running/succeeded/failed 状态和安全结果，不让 HTTP 长连接等待；
 - 使用 client-go v0.36.2 通过 kubeconfig 或 Pod ServiceAccount 访问 Kubernetes API；
 - 列出指定 Namespace 的 Deployment 摘要，并用 fake clientset 测正常、非法参数和 API 故障；
+- 创建带有 1～20 个有序步骤的流水线定义，并校验步骤节点与流水线环境一致；
+- 启动流水线 Run，在事务中复制定义版本与步骤快照，避免后续修改污染历史；
+- 由后台 Worker 严格按 position 串行执行步骤，并区分 Run 状态和 RunStep 状态；
 - 使用 `X-User-ID` 模拟已经完成的认证结果；
 - 用 Service 单元测试和完整 HTTP 测试证明 `test` 观察员看不到 `prod` 节点。
 
@@ -114,6 +117,27 @@ curl -sS -H 'X-User-ID: 1' \
 ```
 
 部署到 Pod 内时设置 `PIPELINE_KUBE_MODE=incluster`，client-go 会读取 ServiceAccount Token 和集群 CA。平台自己的 `kube:read` 只决定用户能否调用接口；ServiceAccount 的 Kubernetes RBAC 决定该进程能否向 apiserver 列出 Deployment，这两层授权不能互相替代。
+
+创建一条两步的测试环境流水线：
+
+```bash
+curl -sS -X POST -H 'X-User-ID: 1' -H 'Content-Type: application/json' \
+  -d '{"name":"test-node-snapshot","environment":"test","steps":[
+    {"name":"before","kind":"node.snapshot","node_id":1},
+    {"name":"after","kind":"node.snapshot","node_id":1}
+  ]}' \
+  http://localhost:8090/api/v1/pipelines
+
+curl -sS -X POST -H 'X-User-ID: 1' \
+  http://localhost:8090/api/v1/pipelines/1/runs
+
+curl -sS -H 'X-User-ID: 1' \
+  http://localhost:8090/api/v1/pipeline-runs/1
+```
+
+Run 接口返回 `202 Accepted`，后台 Worker 将步骤从 `queued -> running -> succeeded/failed`
+依次推进。当前为了讲清快照和状态机，只支持安全的 `node.snapshot`，不接受任意 shell。
+生产多 Worker 还需要步骤租约、超时回收、重试预算、取消传播和幂等键。
 
 ## 分支路线
 

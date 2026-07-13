@@ -89,6 +89,7 @@ func (r *GormRepository) Seed(ctx context.Context) error {
 		permissions := []Permission{
 			{Code: "pipeline:read", Name: "查看流水线"},
 			{Code: "pipeline:run", Name: "执行流水线"},
+			{Code: "pipeline:write", Name: "维护流水线定义"},
 			{Code: "node:read", Name: "查看执行节点"},
 			{Code: "node:write", Name: "维护执行节点"},
 			{Code: "audit:read", Name: "查看审计事件"},

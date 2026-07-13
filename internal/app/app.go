@@ -21,13 +21,15 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/kube"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
+	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
 
 type App struct {
-	db      *gorm.DB
-	handler http.Handler
-	worker  *job.Worker
+	db             *gorm.DB
+	handler        http.Handler
+	worker         *job.Worker
+	pipelineWorker *pipeline.Worker
 }
 
 func New(cfg config.Config, logger *slog.Logger) (*App, error) {
@@ -67,6 +69,10 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 		&node.Node{},
 		&audit.Event{},
 		&job.Job{},
+		&pipeline.Definition{},
+		&pipeline.Step{},
+		&pipeline.Run{},
+		&pipeline.RunStep{},
 	); err != nil {
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}
@@ -91,15 +97,22 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 		worker.Close()
 		return nil, fmt.Errorf("initialize kubernetes integration: %w", err)
 	}
+	pipelineRepository := pipeline.NewGormRepository(db)
+	pipelineService := pipeline.NewService(pipelineRepository, nodeRepository, service)
+	pipelineWorker := pipeline.NewWorker(pipelineRepository, pipeline.NewSnapshotExecutor(nodeRepository), logger)
+	pipelineWorker.Start(context.Background())
 	return &App{
-		db: db, worker: worker,
-		handler: httpapi.New(service, nodeService, auditService, jobService, kubeService, logger).Router(),
+		db: db, worker: worker, pipelineWorker: pipelineWorker,
+		handler: httpapi.New(service, nodeService, auditService, jobService, kubeService, pipelineService, logger).Router(),
 	}, nil
 }
 
 func (a *App) Handler() http.Handler { return a.handler }
 
 func (a *App) Close() error {
+	if a.pipelineWorker != nil {
+		a.pipelineWorker.Close()
+	}
 	// Worker 必须先停止，才能关闭它仍可能访问的数据库连接池。
 	if a.worker != nil {
 		a.worker.Close()

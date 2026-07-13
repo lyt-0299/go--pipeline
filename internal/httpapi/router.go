@@ -17,6 +17,7 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/kube"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
+	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
 
@@ -29,16 +30,17 @@ const (
 )
 
 type Server struct {
-	rbac   *rbac.Service
-	nodes  *node.Service
-	audit  *audit.Service
-	jobs   *job.Service
-	kube   *kube.Service
-	logger *slog.Logger
+	rbac      *rbac.Service
+	nodes     *node.Service
+	audit     *audit.Service
+	jobs      *job.Service
+	kube      *kube.Service
+	pipelines *pipeline.Service
+	logger    *slog.Logger
 }
 
-func New(rbacService *rbac.Service, nodeService *node.Service, auditService *audit.Service, jobService *job.Service, kubeService *kube.Service, logger *slog.Logger) *Server {
-	return &Server{rbac: rbacService, nodes: nodeService, audit: auditService, jobs: jobService, kube: kubeService, logger: logger}
+func New(rbacService *rbac.Service, nodeService *node.Service, auditService *audit.Service, jobService *job.Service, kubeService *kube.Service, pipelineService *pipeline.Service, logger *slog.Logger) *Server {
+	return &Server{rbac: rbacService, nodes: nodeService, audit: auditService, jobs: jobService, kube: kubeService, pipelines: pipelineService, logger: logger}
 }
 
 func (s *Server) Router() http.Handler {
@@ -65,6 +67,10 @@ func (s *Server) Router() http.Handler {
 	api.GET("/jobs/:id", s.require("job:read"), s.getJob)
 	api.POST("/jobs", s.withAudit("job.submit", "job"), s.require("job:submit"), s.submitJob)
 	api.GET("/kube/namespaces/:namespace/deployments", s.require("kube:read"), s.listDeployments)
+	api.GET("/pipelines", s.require("pipeline:read"), s.listPipelines)
+	api.POST("/pipelines", s.withAudit("pipeline.create", "pipeline"), s.require("pipeline:write"), s.createPipeline)
+	api.POST("/pipelines/:id/runs", s.withAudit("pipeline.run", "pipeline_run"), s.require("pipeline:run"), s.startPipelineRun)
+	api.GET("/pipeline-runs/:id", s.require("pipeline:read"), s.getPipelineRun)
 	return router
 }
 
@@ -211,18 +217,24 @@ func (s *Server) writeError(c *gin.Context, err error) {
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, kube.ErrInvalidArgument):
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
+	case errors.Is(err, pipeline.ErrInvalidArgument):
+		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, rbac.ErrRoleNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "role not found"
 	case errors.Is(err, node.ErrNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "node not found"
 	case errors.Is(err, job.ErrNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "job not found"
+	case errors.Is(err, pipeline.ErrNotFound):
+		status, code, message = http.StatusNotFound, "NOT_FOUND", "pipeline resource not found"
 	case errors.Is(err, node.ErrConflict):
 		status, code, message = http.StatusConflict, "CONFLICT", "node already exists"
 	case errors.Is(err, node.ErrForbidden):
 		status, code, message = http.StatusForbidden, "FORBIDDEN", "node access forbidden"
 	case errors.Is(err, job.ErrForbidden):
 		status, code, message = http.StatusForbidden, "FORBIDDEN", "job access forbidden"
+	case errors.Is(err, pipeline.ErrForbidden):
+		status, code, message = http.StatusForbidden, "FORBIDDEN", "pipeline access forbidden"
 	case errors.Is(err, kube.ErrUnavailable):
 		status, code, message = http.StatusServiceUnavailable, "KUBERNETES_UNAVAILABLE", "kubernetes integration is disabled"
 	case errors.Is(err, kube.ErrDependency):

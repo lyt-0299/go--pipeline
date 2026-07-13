@@ -122,4 +122,48 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+
+	// stage15 不只测 Repository：这里从 HTTP 创建两步流水线，
+	// 启动 Run，再等待后台 Worker 按顺序将两个步骤都推进到 succeeded。
+	createPipelineRequest := httptest.NewRequest(http.MethodPost, "/api/v1/pipelines", bytes.NewBufferString(
+		`{"name":"test-snapshot-pipeline","environment":"test","steps":[`+
+			`{"name":"before","kind":"node.snapshot","node_id":1},`+
+			`{"name":"after","kind":"node.snapshot","node_id":1}]}`,
+	))
+	createPipelineRequest.Header.Set("Content-Type", "application/json")
+	createPipelineRequest.Header.Set("X-User-ID", "1")
+	createPipelineResponse := httptest.NewRecorder()
+	application.Handler().ServeHTTP(createPipelineResponse, createPipelineRequest)
+	if createPipelineResponse.Code != http.StatusCreated {
+		t.Fatalf("create pipeline status=%d body=%s", createPipelineResponse.Code, createPipelineResponse.Body.String())
+	}
+
+	startRunRequest := httptest.NewRequest(http.MethodPost, "/api/v1/pipelines/1/runs", nil)
+	startRunRequest.Header.Set("X-User-ID", "1")
+	startRunResponse := httptest.NewRecorder()
+	application.Handler().ServeHTTP(startRunResponse, startRunRequest)
+	if startRunResponse.Code != http.StatusAccepted {
+		t.Fatalf("start run status=%d body=%s", startRunResponse.Code, startRunResponse.Body.String())
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		getRunRequest := httptest.NewRequest(http.MethodGet, "/api/v1/pipeline-runs/1", nil)
+		getRunRequest.Header.Set("X-User-ID", "1")
+		getRunResponse := httptest.NewRecorder()
+		application.Handler().ServeHTTP(getRunResponse, getRunRequest)
+		body := getRunResponse.Body.String()
+		// 步骤也有 status 字段，不能因为“第一步 succeeded”就误判整个 Run 完成。
+		// 这里匹配 Run 层 environment 后紧邻的 status，再检查三个终态字段。
+		if getRunResponse.Code == http.StatusOK && strings.Contains(body, `"environment":"test","status":"succeeded"`) {
+			if strings.Count(body, `"status":"succeeded"`) != 3 || !strings.Contains(body, `"current_step":2`) {
+				t.Fatalf("pipeline steps did not finish: %s", body)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pipeline run did not finish: status=%d body=%s", getRunResponse.Code, body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

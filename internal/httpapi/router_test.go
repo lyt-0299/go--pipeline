@@ -15,6 +15,7 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/kube"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
+	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
 
@@ -94,8 +95,9 @@ func testRouter() http.Handler {
 	nodeService := node.NewService(&apiNodeRepository{}, rbacService)
 	auditService := audit.NewService(&apiAuditRepository{})
 	jobService := job.NewService(&apiJobRepository{}, &apiNodeRepository{}, rbacService)
+	pipelineService := pipeline.NewService(&apiPipelineRepository{}, &apiNodeRepository{}, rbacService)
 	kubeService, _ := kube.New("disabled", "")
-	return New(rbacService, nodeService, auditService, jobService, kubeService, logger).Router()
+	return New(rbacService, nodeService, auditService, jobService, kubeService, pipelineService, logger).Router()
 }
 
 func TestDisabledKubernetesIntegrationReturns503(t *testing.T) {
@@ -142,5 +144,29 @@ func (*apiNodeRepository) Get(context.Context, uint) (node.Node, error) {
 }
 func (*apiNodeRepository) Create(context.Context, *node.Node) error { return nil }
 func (*apiNodeRepository) TouchHeartbeat(context.Context, uint, string, int, time.Time) error {
+	return nil
+}
+
+type apiPipelineRepository struct{}
+
+func (*apiPipelineRepository) CreateDefinition(context.Context, *pipeline.Definition) error {
+	return nil
+}
+func (*apiPipelineRepository) GetDefinition(context.Context, uint) (pipeline.Definition, error) {
+	return pipeline.Definition{}, pipeline.ErrNotFound
+}
+func (*apiPipelineRepository) ListDefinitions(context.Context, pipeline.DefinitionFilter) ([]pipeline.Definition, int64, error) {
+	return []pipeline.Definition{}, 0, nil
+}
+func (*apiPipelineRepository) CreateRun(context.Context, pipeline.Definition, uint, string) (pipeline.Run, error) {
+	return pipeline.Run{}, nil
+}
+func (*apiPipelineRepository) GetRun(context.Context, uint) (pipeline.Run, error) {
+	return pipeline.Run{}, pipeline.ErrNotFound
+}
+func (*apiPipelineRepository) ClaimNextStep(context.Context, time.Time) (pipeline.Run, pipeline.RunStep, error) {
+	return pipeline.Run{}, pipeline.RunStep{}, pipeline.ErrNoStep
+}
+func (*apiPipelineRepository) FinishStep(context.Context, uint, uint, string, string, string, time.Time) error {
 	return nil
 }
