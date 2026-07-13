@@ -1,0 +1,75 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
+)
+
+type apiRepository struct {
+	codes  map[uint][]string
+	scopes map[uint][]string
+}
+
+func (r *apiRepository) PermissionCodes(_ context.Context, userID uint) ([]string, error) {
+	return append([]string(nil), r.codes[userID]...), nil
+}
+func (r *apiRepository) ScopeValues(_ context.Context, userID uint, _ string) ([]string, error) {
+	return append([]string(nil), r.scopes[userID]...), nil
+}
+func (r *apiRepository) ReplaceRoleScopes(context.Context, uint, string, []string) error { return nil }
+func (r *apiRepository) Seed(context.Context) error                                      { return nil }
+
+func TestDecisionRequiresIdentity(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/me/decision?permission=pipeline:read", nil)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestDecisionReturnsViewerScope(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/me/decision?permission=pipeline:read&resource=environment", nil)
+	request.Header.Set("X-User-ID", "2")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"scope":["test"]`) {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestViewerCannotReplaceScopes(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(http.MethodPut, "/api/v1/roles/2/scopes", bytes.NewBufferString(
+		`{"resource":"environment","values":["prod"]}`,
+	))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-User-ID", "2")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func testRouter() http.Handler {
+	repo := &apiRepository{
+		codes: map[uint][]string{
+			1: {"pipeline:read", "pipeline:run", "rbac:grant"},
+			2: {"pipeline:read"},
+		},
+		scopes: map[uint][]string{1: {"*"}, 2: {"test"}},
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	return New(rbac.NewService(repo), logger).Router()
+}

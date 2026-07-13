@@ -1,0 +1,74 @@
+# go-pipeline
+
+`go-pipeline` 是 Go 运维开发课程的第二个递进项目。Vblog 负责管理端和通用 Web 工程化，本项目负责流水线编排、执行节点、异步任务、Kubernetes 执行、可观测性和 Agent 通信。
+
+## stage10 能做什么
+
+- 使用 Gin 提供健康检查和 RBAC API；
+- 使用 GORM + SQLite 保存角色、权限和数据范围；
+- 区分动作权限与环境范围；
+- 使用 `X-User-ID` 模拟已经完成的认证结果；
+- 用 Service 单元测试和 HTTP 测试证明授权边界。
+
+> `X-User-ID` 只用于课程开发环境。生产系统必须使用可信的 Token、会话或网关身份，绝不能相信客户端随意提交的用户编号。
+
+## 运行
+
+需要 Go 1.26 或兼容版本：
+
+```bash
+go mod tidy
+go test ./...
+go run ./cmd/server
+```
+
+默认监听 `:8090`，数据库写入 `data/pipeline.db`。第一次启动会生成两类课堂账号：
+
+| 用户编号 | 角色 | 动作权限 | 环境范围 |
+|---|---|---|---|
+| `1` | admin | 全部 stage10 权限 | `*` |
+| `2` | viewer | `pipeline:read` | `test` |
+
+验证 viewer 的授权决策：
+
+```bash
+curl -sS -H 'X-User-ID: 2' \
+  'http://localhost:8090/api/v1/me/decision?permission=pipeline:read&resource=environment'
+```
+
+管理员替换 viewer 角色的环境范围：
+
+```bash
+curl -sS -X PUT -H 'X-User-ID: 1' -H 'Content-Type: application/json' \
+  -d '{"resource":"environment","values":["test","staging"]}' \
+  http://localhost:8090/api/v1/roles/2/scopes
+```
+
+## 分支路线
+
+后续分支会在上一阶段可运行结果上继续演进：
+
+```text
+stage10 RBAC 与数据范围
+  -> stage11 执行节点与资产
+  -> stage12 审计事件
+  -> stage13 异步任务
+  -> stage14 Kubernetes 执行器
+  -> stage15 流水线与发布状态机
+  -> stage16 指标与告警
+  -> stage17 测试、竞态与性能
+  -> stage18 Doctor 与交付
+  -> stage19 gRPC Agent
+  -> stage20 Redis 协调与 Kafka 事件
+```
+
+## 架构参考与教学改造原则
+
+本项目不是某个开源仓库的精简复制版，而是参考成熟项目的职责划分后重新实现：
+
+- [Woodpecker CI](https://github.com/woodpecker-ci/woodpecker)：参考 server、agent、workflow、step 和执行后端的边界；
+- [Task](https://github.com/go-task/task)：参考本地命令执行、任务依赖、并发控制、取消和退出码语义；
+- [Tekton Pipelines](https://github.com/tektoncd/pipeline)：参考 Task 与 Pipeline 解耦、以容器为执行单元的思想；
+- [Argo Workflows](https://github.com/argoproj/argo-workflows)：参考 DAG、重试、超时、退出钩子和 Kubernetes 工作流状态。
+
+课堂实现遵守三个限制：每个阶段只引入当前需要的新抽象；每个分支都能独立运行和测试；先用较小实现讲透机制，再逐步替换为数据库、消息队列、Kubernetes 和远程 Agent。参考项目各自拥有独立许可证，本仓库没有复制其源代码。
