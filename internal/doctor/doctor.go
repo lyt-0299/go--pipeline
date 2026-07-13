@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,10 +51,10 @@ func Run(ctx context.Context, cfg config.Config) Report {
 	case "disabled":
 		add("kubernetes", "skipped", "integration is disabled by configuration")
 	case "kubeconfig":
-		if info, err := os.Stat(cfg.Kubeconfig); err != nil || info.IsDir() {
-			add("kubernetes", "failed", "kubeconfig path is not a readable regular file")
+		if err := checkKubeconfig(cfg.Kubeconfig); err != nil {
+			add("kubernetes", "failed", err.Error())
 		} else {
-			add("kubernetes", "passed", "kubeconfig file exists; Doctor does not contact the cluster")
+			add("kubernetes", "passed", "kubeconfig is a readable, non-empty regular file; Doctor does not contact the cluster")
 		}
 	case "incluster":
 		if os.Getenv("KUBERNETES_SERVICE_HOST") == "" {
@@ -63,6 +64,28 @@ func Run(ctx context.Context, cfg config.Config) Report {
 		}
 	}
 	return report
+}
+
+func checkKubeconfig(path string) error {
+	// os.Open 比 os.Stat 多证明一件事：运行 Doctor 的用户确实能读取该路径。
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open kubeconfig: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat kubeconfig: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("kubeconfig is not a regular file")
+	}
+	var probe [1]byte
+	// 这里只验证文件非空，不在 Doctor 里重复 client-go 的完整 YAML 解析逻辑。
+	if _, err := io.ReadFull(file, probe[:]); err != nil {
+		return fmt.Errorf("read kubeconfig: %w", err)
+	}
+	return nil
 }
 
 func checkDataDirectory(dsn string) error {

@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -35,5 +36,58 @@ func TestRunFailsWhenDatabaseDoesNotExist(t *testing.T) {
 	report := Run(context.Background(), config.Config{DBDSN: path, KubeMode: "disabled"})
 	if report.Healthy {
 		t.Fatalf("report=%#v", report)
+	}
+}
+
+func TestRunChecksKubeconfigAsReadableNonEmptyRegularFile(t *testing.T) {
+	directory := t.TempDir()
+	databasePath := filepath.Join(directory, "doctor.db")
+	if err := os.WriteFile(databasePath, []byte("not-used-by-this-focused-assertion"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, item := range []struct {
+		name       string
+		prepare    func(t *testing.T) string
+		wantStatus string
+	}{
+		{
+			name: "non-empty regular file",
+			prepare: func(t *testing.T) string {
+				path := filepath.Join(directory, "valid.kubeconfig")
+				if err := os.WriteFile(path, []byte("apiVersion: v1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			},
+			wantStatus: "passed",
+		},
+		{
+			name: "empty file",
+			prepare: func(t *testing.T) string {
+				path := filepath.Join(directory, "empty.kubeconfig")
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			},
+			wantStatus: "failed",
+		},
+		{
+			name:       "directory",
+			prepare:    func(*testing.T) string { return directory },
+			wantStatus: "failed",
+		},
+	} {
+		t.Run(item.name, func(t *testing.T) {
+			// 直接测窄函数，避免数据库检查结果掩盖 kubeconfig 的判断。
+			err := checkKubeconfig(item.prepare(t))
+			if item.wantStatus == "passed" && err != nil {
+				t.Fatalf("expected passed, got %v", err)
+			}
+			if item.wantStatus == "failed" && err == nil {
+				t.Fatal("expected kubeconfig check failure")
+			}
+		})
 	}
 }
