@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	agentv1 "gitee.com/nanchu7653072/go--pipeline/gen/agent/v1"
@@ -97,14 +98,20 @@ func (s *service) Snapshot(_ context.Context, request *agentv1.SnapshotRequest) 
 }
 
 type Client struct {
-	token   string
-	timeout time.Duration
-	opts    []grpc.DialOption
+	token       string
+	timeout     time.Duration
+	opts        []grpc.DialOption
+	mu          sync.Mutex
+	connections map[string]*grpc.ClientConn
+	closed      bool
 }
 
 func NewClient(token string, opts ...grpc.DialOption) *Client {
 	base := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
-	return &Client{token: strings.TrimSpace(token), timeout: 3 * time.Second, opts: append(base, opts...)}
+	return &Client{
+		token: strings.TrimSpace(token), timeout: 3 * time.Second,
+		opts: append(base, opts...), connections: make(map[string]*grpc.ClientConn),
+	}
 }
 
 func (c *Client) Snapshot(ctx context.Context, address string, runID, stepID uint) (Snapshot, error) {
@@ -112,12 +119,10 @@ func (c *Client) Snapshot(ctx context.Context, address string, runID, stepID uin
 	if address == "" || c.token == "" || runID == 0 || stepID == 0 {
 		return Snapshot{}, fmt.Errorf("%w: address, token, run_id and step_id are required", ErrInvalidArgument)
 	}
-	// grpc.NewClient 不会在创建时立即发网络请求；真正建连受下面 RPC Context 超时约束。
-	connection, err := grpc.NewClient("passthrough:///"+address, c.opts...)
+	connection, err := c.connection(address)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("%w: create client: %v", ErrUnavailable, err)
+		return Snapshot{}, err
 	}
-	defer connection.Close()
 	requestCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	requestCtx = metadata.AppendToOutgoingContext(requestCtx, "authorization", "Bearer "+c.token)
@@ -139,4 +144,41 @@ func (c *Client) Snapshot(ctx context.Context, address string, runID, stepID uin
 		AgentID: response.GetAgentId(), Hostname: response.GetHostname(), AgentVersion: response.GetAgentVersion(),
 		GOOS: response.GetGoos(), GOARCH: response.GetGoarch(), Capacity: response.GetCapacity(), ObservedUnix: response.GetObservedUnix(),
 	}, nil
+}
+
+func (c *Client) connection(address string) (*grpc.ClientConn, error) {
+	// ClientConn 支持并发 RPC；这里用 Mutex 只保护 map 和关闭状态，不包住真正 RPC。
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, fmt.Errorf("%w: agent client is closed", ErrUnavailable)
+	}
+	if connection := c.connections[address]; connection != nil {
+		return connection, nil
+	}
+	// grpc.NewClient 只建立长期 ClientConn 对象；实际拨号会在第一次 RPC 时发生。
+	connection, err := grpc.NewClient("passthrough:///"+address, c.opts...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: create client: %v", ErrUnavailable, err)
+	}
+	c.connections[address] = connection
+	return connection, nil
+}
+
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	var closeErrors []error
+	for address, connection := range c.connections {
+		if err := connection.Close(); err != nil {
+			closeErrors = append(closeErrors, fmt.Errorf("close agent connection %s: %w", address, err))
+		}
+	}
+	clear(c.connections)
+	// errors.Join 保留每个地址的关闭错误，调用方仍可用 errors.Is/As 检查错误链。
+	return errors.Join(closeErrors...)
 }

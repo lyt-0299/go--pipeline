@@ -34,6 +34,7 @@ type App struct {
 	handler        http.Handler
 	worker         *job.Worker
 	pipelineWorker *pipeline.Worker
+	agentClient    *agentgrpc.Client
 }
 
 func New(cfg config.Config, logger *slog.Logger) (*App, error) {
@@ -96,7 +97,7 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	pipelineWorker := pipeline.NewWorker(pipelineRepository, pipeline.NewSnapshotExecutor(nodeRepository, remoteAgent), metrics, logger)
 	pipelineWorker.Start(context.Background())
 	return &App{
-		db: db, worker: worker, pipelineWorker: pipelineWorker,
+		db: db, worker: worker, pipelineWorker: pipelineWorker, agentClient: remoteAgent,
 		handler: httpapi.New(service, nodeService, auditService, jobService, kubeService, pipelineService, metrics, readiness, logger).Router(),
 	}, nil
 }
@@ -106,6 +107,10 @@ func (a *App) Handler() http.Handler { return a.handler }
 func (a *App) Close() error {
 	if a.pipelineWorker != nil {
 		a.pipelineWorker.Close()
+	}
+	// 先停调用 Agent 的 Worker，再关闭它复用的 gRPC ClientConn。
+	if a.agentClient != nil {
+		_ = a.agentClient.Close()
 	}
 	// Worker 必须先停止，才能关闭它仍可能访问的数据库连接池。
 	if a.worker != nil {
