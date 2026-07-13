@@ -30,8 +30,8 @@ func LoadAgentConfig() (AgentConfig, error) {
 		Capacity: capacity,
 		Version:  buildinfo.Version,
 	}
-	if cfg.Token == "" {
-		return AgentConfig{}, fmt.Errorf("PIPELINE_AGENT_SHARED_TOKEN is required")
+	if len(cfg.Token) < 16 {
+		return AgentConfig{}, fmt.Errorf("PIPELINE_AGENT_SHARED_TOKEN must contain at least 16 characters")
 	}
 	if !strings.Contains(cfg.Addr, ":") {
 		return AgentConfig{}, fmt.Errorf("PIPELINE_AGENT_ADDR must be host:port")

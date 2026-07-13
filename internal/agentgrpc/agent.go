@@ -54,8 +54,8 @@ type service struct {
 func NewServer(cfg ServerConfig) (*grpc.Server, error) {
 	cfg.AgentID = strings.TrimSpace(cfg.AgentID)
 	cfg.Token = strings.TrimSpace(cfg.Token)
-	if cfg.AgentID == "" || cfg.Token == "" || cfg.Capacity < 1 {
-		return nil, fmt.Errorf("%w: agent_id, token and positive capacity are required", ErrInvalidArgument)
+	if cfg.AgentID == "" || len(cfg.Token) < 16 || cfg.Capacity < 1 {
+		return nil, fmt.Errorf("%w: agent_id, token of at least 16 bytes and positive capacity are required", ErrInvalidArgument)
 	}
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -116,8 +116,8 @@ func NewClient(token string, opts ...grpc.DialOption) *Client {
 
 func (c *Client) Snapshot(ctx context.Context, address string, runID, stepID uint) (Snapshot, error) {
 	address = strings.TrimSpace(address)
-	if address == "" || c.token == "" || runID == 0 || stepID == 0 {
-		return Snapshot{}, fmt.Errorf("%w: address, token, run_id and step_id are required", ErrInvalidArgument)
+	if address == "" || len(c.token) < 16 || runID == 0 || stepID == 0 {
+		return Snapshot{}, fmt.Errorf("%w: address, token of at least 16 bytes, run_id and step_id are required", ErrInvalidArgument)
 	}
 	connection, err := c.connection(address)
 	if err != nil {

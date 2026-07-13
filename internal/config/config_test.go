@@ -42,3 +42,10 @@ func TestLoadRejectsUnknownLogLevel(t *testing.T) {
 		t.Fatal("expected invalid log level error")
 	}
 }
+
+func TestLoadRejectsShortAgentToken(t *testing.T) {
+	t.Setenv("PIPELINE_AGENT_SHARED_TOKEN", "short")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected short agent token error")
+	}
+}

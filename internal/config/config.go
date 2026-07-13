@@ -54,6 +54,9 @@ func Load() (Config, error) {
 	if cfg.PprofAddr != "" && cfg.PprofAddr == cfg.Addr {
 		return Config{}, fmt.Errorf("PIPELINE_PPROF_ADDR must differ from PIPELINE_ADDR")
 	}
+	if cfg.AgentToken != "" && len(cfg.AgentToken) < 16 {
+		return Config{}, fmt.Errorf("PIPELINE_AGENT_SHARED_TOKEN must contain at least 16 characters when configured")
+	}
 	return cfg, nil
 }
 

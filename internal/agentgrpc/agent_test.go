@@ -41,7 +41,7 @@ func TestSnapshotUsesMetadataAuthenticationAndStableDTO(t *testing.T) {
 		t.Fatalf("two RPCs should reuse one ClientConn, dial count=%d", got)
 	}
 
-	wrongToken := NewClient("wrong-secret", dialer)
+	wrongToken := NewClient("wrong-classroom-secret", dialer)
 	t.Cleanup(func() { _ = wrongToken.Close() })
 	if _, err := wrongToken.Snapshot(context.Background(), "bufnet", 15, 2); !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("expected unauthenticated, got %v", err)

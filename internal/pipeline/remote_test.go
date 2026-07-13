@@ -14,7 +14,7 @@ import (
 func TestAgentSnapshotStepCallsAuthenticatedGRPCExecutor(t *testing.T) {
 	listener := bufconn.Listen(1024 * 1024)
 	server, err := agentgrpc.NewServer(agentgrpc.ServerConfig{
-		AgentID: "remote-01", Version: "stage19", Token: "shared-secret", Capacity: 3,
+		AgentID: "remote-01", Version: "stage19", Token: "stage19-shared-secret", Capacity: 3,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -22,7 +22,7 @@ func TestAgentSnapshotStepCallsAuthenticatedGRPCExecutor(t *testing.T) {
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(func() { server.Stop(); _ = listener.Close() })
 
-	client := agentgrpc.NewClient("shared-secret", grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+	client := agentgrpc.NewClient("stage19-shared-secret", grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
 		return listener.Dial()
 	}))
 	executor := NewSnapshotExecutor(testNodes{
