@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -18,6 +20,8 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/agentgrpc"
 	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
 	"gitee.com/nanchu7653072/go--pipeline/internal/config"
+	"gitee.com/nanchu7653072/go--pipeline/internal/coordination"
+	"gitee.com/nanchu7653072/go--pipeline/internal/event"
 	"gitee.com/nanchu7653072/go--pipeline/internal/health"
 	"gitee.com/nanchu7653072/go--pipeline/internal/httpapi"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
@@ -35,6 +39,8 @@ type App struct {
 	worker         *job.Worker
 	pipelineWorker *pipeline.Worker
 	agentClient    *agentgrpc.Client
+	eventWorker    *event.Worker
+	redisClient    *redis.Client
 }
 
 func New(cfg config.Config, logger *slog.Logger) (*App, error) {
@@ -89,15 +95,35 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 		worker.Close()
 		return nil, fmt.Errorf("initialize kubernetes integration: %w", err)
 	}
-	pipelineRepository := pipeline.NewGormRepository(db)
+	pipelineRepository := pipeline.NewGormRepository(db, cfg.KafkaTopic)
 	pipelineService := pipeline.NewService(pipelineRepository, nodeRepository, service)
 	metrics := telemetry.New()
 	readiness := health.New(db)
 	remoteAgent := agentgrpc.NewClient(cfg.AgentToken)
-	pipelineWorker := pipeline.NewWorker(pipelineRepository, pipeline.NewSnapshotExecutor(nodeRepository, remoteAgent), metrics, logger)
+	var gate pipeline.Gate
+	var redisClient *redis.Client
+	if cfg.RedisAddr != "" {
+		redisClient = redis.NewClient(&redis.Options{Addr: cfg.RedisAddr, Password: cfg.RedisPassword})
+		pingCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := redisClient.Ping(pingCtx).Err()
+		cancel()
+		if err != nil {
+			_ = redisClient.Close()
+			worker.Close()
+			return nil, fmt.Errorf("connect redis coordination: %w", err)
+		}
+		gate = coordination.NewManager(redisClient, "go-pipeline:", 10*time.Second)
+	}
+	pipelineWorker := pipeline.NewWorker(pipelineRepository, pipeline.NewSnapshotExecutor(nodeRepository, remoteAgent), metrics, gate, logger)
 	pipelineWorker.Start(context.Background())
+	var eventWorker *event.Worker
+	if len(cfg.KafkaBrokers) > 0 {
+		eventWorker = event.NewWorker(event.NewGormRepository(db), event.NewKafkaProducer(cfg.KafkaBrokers), logger)
+		eventWorker.Start(context.Background())
+	}
 	return &App{
 		db: db, worker: worker, pipelineWorker: pipelineWorker, agentClient: remoteAgent,
+		eventWorker: eventWorker, redisClient: redisClient,
 		handler: httpapi.New(service, nodeService, auditService, jobService, kubeService, pipelineService, metrics, readiness, logger).Router(),
 	}, nil
 }
@@ -105,6 +131,9 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 func (a *App) Handler() http.Handler { return a.handler }
 
 func (a *App) Close() error {
+	if a.eventWorker != nil {
+		a.eventWorker.Close()
+	}
 	if a.pipelineWorker != nil {
 		a.pipelineWorker.Close()
 	}
@@ -115,6 +144,9 @@ func (a *App) Close() error {
 	// Worker 必须先停止，才能关闭它仍可能访问的数据库连接池。
 	if a.worker != nil {
 		a.worker.Close()
+	}
+	if a.redisClient != nil {
+		_ = a.redisClient.Close()
 	}
 	// GORM 本身是封装层，真正需要关闭的是底层 database/sql 连接池。
 	sqlDB, err := a.db.DB()

@@ -21,10 +21,22 @@ type Observer interface {
 	RunFinished(result string)
 }
 
+type Gate interface {
+	// entered=false, err=nil 表示另一个实例持有租约，当前轮询安静跳过。
+	// 协调依赖故障才返回 err，便于将正常竞争与 Redis 故障分开。
+	Enter(context.Context) (release func() error, entered bool, err error)
+}
+
 type noopObserver struct{}
 
 func (noopObserver) StepFinished(string, string, time.Duration) {}
 func (noopObserver) RunFinished(string)                         {}
+
+type noopGate struct{}
+
+func (noopGate) Enter(context.Context) (func() error, bool, error) {
+	return func() error { return nil }, true, nil
+}
 
 type SnapshotExecutor struct {
 	nodes  NodeReader
@@ -64,6 +76,7 @@ type Worker struct {
 	executor Executor
 	log      *slog.Logger
 	observer Observer
+	gate     Gate
 	poll     time.Duration
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
@@ -71,11 +84,14 @@ type Worker struct {
 	stop     sync.Once
 }
 
-func NewWorker(repo Repository, executor Executor, observer Observer, logger *slog.Logger) *Worker {
+func NewWorker(repo Repository, executor Executor, observer Observer, gate Gate, logger *slog.Logger) *Worker {
 	if observer == nil {
 		observer = noopObserver{}
 	}
-	return &Worker{repo: repo, executor: executor, observer: observer, log: logger, poll: 100 * time.Millisecond}
+	if gate == nil {
+		gate = noopGate{}
+	}
+	return &Worker{repo: repo, executor: executor, observer: observer, gate: gate, log: logger, poll: 100 * time.Millisecond}
 }
 
 func (w *Worker) Start(parent context.Context) {
@@ -113,6 +129,18 @@ func (w *Worker) loop(ctx context.Context) {
 }
 
 func (w *Worker) runOne(ctx context.Context) error {
+	release, entered, err := w.gate.Enter(ctx)
+	if err != nil {
+		return fmt.Errorf("enter pipeline worker gate: %w", err)
+	}
+	if !entered {
+		return ErrNoStep
+	}
+	defer func() {
+		if err := release(); err != nil {
+			w.log.Warn("release pipeline worker gate failed", "error", err)
+		}
+	}()
 	run, step, err := w.repo.ClaimNextStep(ctx, time.Now().UTC())
 	if err != nil {
 		return err

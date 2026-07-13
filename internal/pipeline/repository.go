@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+
+	"gitee.com/nanchu7653072/go--pipeline/internal/event"
 )
 
 var (
@@ -24,9 +26,18 @@ type Repository interface {
 	FinishStep(context.Context, uint, uint, string, string, string, time.Time) error
 }
 
-type GormRepository struct{ db *gorm.DB }
+type GormRepository struct {
+	db         *gorm.DB
+	eventTopic string
+}
 
-func NewGormRepository(db *gorm.DB) *GormRepository { return &GormRepository{db: db} }
+func NewGormRepository(db *gorm.DB, topics ...string) *GormRepository {
+	topic := "pipeline.events"
+	if len(topics) > 0 && topics[0] != "" {
+		topic = topics[0]
+	}
+	return &GormRepository{db: db, eventTopic: topic}
+}
 
 func (r *GormRepository) CreateDefinition(ctx context.Context, item *Definition) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -192,8 +203,7 @@ func (r *GormRepository) FinishStep(
 			return ErrNotFound
 		}
 		if status == StatusFailed {
-			return tx.Model(&Run{}).Where("id = ? AND status = ?", runID, StatusRunning).
-				Updates(map[string]any{"status": StatusFailed, "error": errorText, "finished_at": finishedAt}).Error
+			return r.finishRun(tx, runID, StatusFailed, errorText, finishedAt)
 		}
 		var unfinished int64
 		if err := tx.Model(&RunStep{}).Where("run_id = ? AND status IN ?", runID, []string{StatusQueued, StatusRunning}).
@@ -201,9 +211,29 @@ func (r *GormRepository) FinishStep(
 			return err
 		}
 		if unfinished == 0 {
-			return tx.Model(&Run{}).Where("id = ? AND status = ?", runID, StatusRunning).
-				Updates(map[string]any{"status": StatusSucceeded, "finished_at": finishedAt}).Error
+			return r.finishRun(tx, runID, StatusSucceeded, "", finishedAt)
 		}
 		return nil
+	})
+}
+
+func (r *GormRepository) finishRun(tx *gorm.DB, runID uint, status, errorText string, finishedAt time.Time) error {
+	result := tx.Model(&Run{}).Where("id = ? AND status = ?", runID, StatusRunning).
+		Updates(map[string]any{"status": status, "error": errorText, "finished_at": finishedAt})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	var run Run
+	if err := tx.First(&run, runID).Error; err != nil {
+		return err
+	}
+	// Outbox 与 Run 终态使用同一个 tx：Kafka 此刻不可用也不影响业务提交，
+	// 后台 Dispatcher 稍后再把 pending 事件发送出去。
+	return event.EnqueueRunFinished(tx, r.eventTopic, event.RunFinishedPayload{
+		RunID: run.ID, DefinitionID: run.DefinitionID, DefinitionVersion: run.DefinitionVersion,
+		Environment: run.Environment, Status: status, FinishedAt: finishedAt,
 	})
 }

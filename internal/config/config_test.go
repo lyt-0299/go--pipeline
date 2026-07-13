@@ -10,6 +10,10 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("PIPELINE_KUBECONFIG", "")
 	t.Setenv("PIPELINE_PPROF_ADDR", "")
 	t.Setenv("PIPELINE_AGENT_SHARED_TOKEN", "")
+	t.Setenv("PIPELINE_REDIS_ADDR", "")
+	t.Setenv("PIPELINE_REDIS_PASSWORD", "")
+	t.Setenv("PIPELINE_KAFKA_BROKERS", "")
+	t.Setenv("PIPELINE_KAFKA_TOPIC", "")
 
 	cfg, err := Load()
 	if err != nil {

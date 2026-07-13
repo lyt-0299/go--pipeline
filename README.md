@@ -2,7 +2,7 @@
 
 `go-pipeline` 是 Go 运维开发课程的第二个递进项目。Vblog 负责管理端和通用 Web 工程化，本项目负责流水线编排、执行节点、异步任务、Kubernetes 执行、可观测性和 Agent 通信。
 
-## stage19 能做什么
+## stage20 能做什么
 
 - 使用 Gin 提供健康检查和 RBAC API；
 - 使用 GORM + SQLite 保存角色、权限和数据范围；
@@ -33,6 +33,10 @@
 - 提供独立 `pipeline-agent` 进程，暴露标准 gRPC health 和受 Bearer Token 保护的节点快照 RPC；
 - 增加 `agent.snapshot` 流水线步骤，按 CMDB Node.Address 调用远程 Agent，并使用 3 秒 Context 预算；
 - 用 bufconn 内存连接测试正确 Token、错误 Token 和 Pipeline Executor 的完整 RPC 路径；
+- 可选使用 Redis `SET NX + TTL` 为多 Server 的 Pipeline Worker 加全局租约，释放和续期均校验随机 owner token；
+- 在 Pipeline Run 进入终态的同一数据库事务中写入 `pipeline.run.finished.v1` Outbox 事件；
+- 配置 Kafka 后启动 Dispatcher，使用发布租约、失败退避和 `RequireAll` 发送，成功后再标记 published；
+- 用 miniredis 证明旧租约不能误删新 owner，用 fake producer 证明 Kafka 成功/失败时 Outbox 状态正确；
 - 使用 `X-User-ID` 模拟已经完成的认证结果；
 - 用 Service 单元测试和完整 HTTP 测试证明 `test` 观察员看不到 `prod` 节点。
 
@@ -245,6 +249,32 @@ curl -sS -H 'X-User-ID: 1' http://localhost:8090/api/v1/pipeline-runs/1
 ```bash
 export PIPELINE_AGENT_SHARED_TOKEN='replace-with-a-long-random-secret'
 docker compose up --build
+```
+
+### Redis 协调与 Kafka Outbox
+
+Redis 和 Kafka 默认都不是本地启动的必需依赖。Redis 为空时 Pipeline Worker 仍使用数据库 CAS；
+Kafka 为空时 Run 终态仍会与 Outbox 事件一起持久化，但不启动发布 Worker。
+
+```bash
+PIPELINE_REDIS_ADDR=127.0.0.1:6379 \
+PIPELINE_REDIS_PASSWORD='' \
+PIPELINE_KAFKA_BROKERS=127.0.0.1:9092 \
+PIPELINE_KAFKA_TOPIC=pipeline.events \
+./bin/pipeline-server
+```
+
+Redis 配置后伜为跨实例协调依赖，启动时 Ping 失败会快速终止，不会悄悄降级为每个实例都执行。
+当前租约 TTL 为 10 秒，只适合当前最长 3 秒的 Agent Snapshot；真实长任务必须续租并在外部副作用中使用 fencing token。
+
+Outbox 是 at-least-once 发布：Kafka 已接收但数据库标记 published 前进程崩溃，事件会再发一次。
+消费者必须使用 Outbox `event_id` 去重，或将自身处理设计为幂等；不能因为 Producer 使用 `RequireAll` 就宣称实现了端到端 exactly-once。
+
+未启动 Kafka 时可用 SQLite 查看待发事件：
+
+```bash
+sqlite3 data/pipeline.db \
+  'select id,event_type,aggregate_id,status,attempts,last_error from outboxes order by created_at;'
 ```
 
 ## 分支路线

@@ -8,6 +8,7 @@ import (
 	"gorm.io/gorm"
 
 	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
+	"gitee.com/nanchu7653072/go--pipeline/internal/event"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
@@ -33,6 +34,9 @@ var migrations = []migration{
 	}},
 	{version: "003_pipelines", up: func(tx *gorm.DB) error {
 		return tx.AutoMigrate(&pipeline.Definition{}, &pipeline.Step{}, &pipeline.Run{}, &pipeline.RunStep{})
+	}},
+	{version: "004_event_outbox", up: func(tx *gorm.DB) error {
+		return tx.AutoMigrate(&event.Outbox{})
 	}},
 }
 

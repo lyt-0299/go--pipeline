@@ -10,6 +10,7 @@ import (
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 
+	"gitee.com/nanchu7653072/go--pipeline/internal/event"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
@@ -39,7 +40,7 @@ func newTestRepository(t *testing.T) *GormRepository {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&Definition{}, &Step{}, &Run{}, &RunStep{}); err != nil {
+	if err := db.AutoMigrate(&Definition{}, &Step{}, &Run{}, &RunStep{}, &event.Outbox{}); err != nil {
 		t.Fatal(err)
 	}
 	return NewGormRepository(db)
@@ -96,7 +97,7 @@ func TestRunCopiesStepsAndWorkerExecutesThemInOrder(t *testing.T) {
 	}
 
 	executor := &recordingExecutor{}
-	worker := NewWorker(repo, executor, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	worker := NewWorker(repo, executor, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err := worker.runOne(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +117,10 @@ func TestRunCopiesStepsAndWorkerExecutesThemInOrder(t *testing.T) {
 	}
 	if finished.Steps[0].Status != StatusSucceeded || finished.Steps[1].Status != StatusSucceeded {
 		t.Fatalf("steps=%#v", finished.Steps)
+	}
+	var outboxCount int64
+	if err := repo.db.Model(&event.Outbox{}).Where("aggregate_id = ?", run.ID).Count(&outboxCount).Error; err != nil || outboxCount != 1 {
+		t.Fatalf("run terminal state and outbox were not committed together: count=%d error=%v", outboxCount, err)
 	}
 }
 
