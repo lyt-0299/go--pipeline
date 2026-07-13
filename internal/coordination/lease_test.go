@@ -38,3 +38,15 @@ func TestLeaseCannotDeleteNewOwnersValue(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAcquireRejectsLeaseWithoutPositiveTTL(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	manager := NewManager(client, "test:", 0)
+	if _, err := manager.Acquire(context.Background(), "worker"); !errors.Is(err, ErrInvalidLease) {
+		t.Fatalf("error=%v", err)
+	}
+	if keys := server.Keys(); len(keys) != 0 {
+		t.Fatalf("invalid lease must not create a permanent key: %v", keys)
+	}
+}

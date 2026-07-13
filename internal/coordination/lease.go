@@ -12,8 +12,9 @@ import (
 )
 
 var (
-	ErrLeaseHeld = errors.New("redis lease is held by another worker")
-	ErrLeaseLost = errors.New("redis lease ownership was lost")
+	ErrInvalidLease = errors.New("invalid redis lease configuration")
+	ErrLeaseHeld    = errors.New("redis lease is held by another worker")
+	ErrLeaseLost    = errors.New("redis lease ownership was lost")
 )
 
 var releaseScript = redis.NewScript(`
@@ -47,6 +48,9 @@ func NewManager(client *redis.Client, prefix string, ttl time.Duration) *Manager
 }
 
 func (m *Manager) Acquire(ctx context.Context, name string) (*Lease, error) {
+	if m == nil || m.client == nil || m.ttl <= 0 || name == "" {
+		return nil, fmt.Errorf("%w: client, non-empty name and positive ttl are required", ErrInvalidLease)
+	}
 	token, err := randomToken()
 	if err != nil {
 		return nil, err
