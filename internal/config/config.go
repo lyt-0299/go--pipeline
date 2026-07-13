@@ -14,6 +14,8 @@ type Config struct {
 }
 
 func Load() (Config, error) {
+	// 课程项目给出可运行默认值，同时允许容器或 systemd 用环境变量覆盖。
+	// 配置统一在这里读取，业务包因此不需要到处调用 os.Getenv。
 	cfg := Config{
 		Addr:  envOrDefault("PIPELINE_ADDR", ":8090"),
 		DBDSN: envOrDefault("PIPELINE_DB_DSN", "data/pipeline.db"),
@@ -31,6 +33,7 @@ func Load() (Config, error) {
 }
 
 func (c Config) LogLevel() slog.Level {
+	// 对外返回 slog.Level，调用方不必知道字符串到日志等级的映射细节。
 	switch c.Level {
 	case "debug":
 		return slog.LevelDebug

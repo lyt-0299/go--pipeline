@@ -35,6 +35,20 @@ func TestDecisionRequiresIdentity(t *testing.T) {
 	if response.Code != http.StatusUnauthorized {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
+	if response.Header().Get("X-Request-ID") == "" {
+		t.Fatal("expected generated request id")
+	}
+}
+
+func TestRequestIDKeepsGatewayValue(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	request.Header.Set("X-Request-ID", "gateway-42")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Header().Get("X-Request-ID") != "gateway-42" {
+		t.Fatalf("request id=%q", response.Header().Get("X-Request-ID"))
+	}
 }
 
 func TestDecisionReturnsViewerScope(t *testing.T) {

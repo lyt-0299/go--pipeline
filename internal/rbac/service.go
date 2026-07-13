@@ -35,6 +35,8 @@ func (s *Service) PermissionCodes(ctx context.Context, userID uint) ([]string, e
 	if userID == 0 {
 		return nil, fmt.Errorf("%w: user id is required", ErrInvalidArgument)
 	}
+	// Repository 错误在这里翻译成稳定的领域错误。HTTP 层不需要识别 SQLite/GORM
+	// 的具体错误文本，也不会把数据库内部信息暴露给客户端。
 	codes, err := s.repo.PermissionCodes(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: load permission codes", ErrDependency)
@@ -59,6 +61,7 @@ func (s *Service) HasPermission(ctx context.Context, userID uint, required strin
 }
 
 func (s *Service) Decide(ctx context.Context, userID uint, permission, resource string) (Decision, error) {
+	// 输入先清洗再校验，避免 "Environment" 和 "environment" 被当成两类资源。
 	permission = strings.TrimSpace(permission)
 	resource = strings.ToLower(strings.TrimSpace(resource))
 	if permission == "" {
@@ -75,11 +78,14 @@ func (s *Service) Decide(ctx context.Context, userID uint, permission, resource 
 	decision := Decision{
 		Allowed: allowed, Permission: permission, Resource: resource, Scope: []string{},
 	}
+	// 动作已拒绝时不再查范围：既少一次数据库访问，也避免把范围信息泄露给无权用户。
+	// 调用者只查询动作权限时可以省略 resource，此时 Scope 保持稳定的空数组。
 	if !allowed || resource == "" {
 		return decision, nil
 	}
 	values, err := s.repo.ScopeValues(ctx, userID, resource)
 	if err != nil {
+		// 数据库故障不能伪装成“空范围”。前者需要告警和重试，后者是正常授权结果。
 		return Decision{}, fmt.Errorf("%w: load scope values", ErrDependency)
 	}
 	decision.Scope = normalizeValues(values)
@@ -98,6 +104,7 @@ func (s *Service) ReplaceRoleScopes(
 	if !resourcePattern.MatchString(resource) {
 		return fmt.Errorf("%w: invalid resource", ErrInvalidArgument)
 	}
+	// 在 Service 层规范化以后，所有 Repository 实现都会收到相同格式的数据。
 	values := normalizeValues(input.Values)
 	if len(values) == 0 {
 		return fmt.Errorf("%w: at least one scope value is required", ErrInvalidArgument)
@@ -117,6 +124,7 @@ func normalizeValues(values []string) []string {
 			continue
 		}
 		if value == "*" {
+			// 通配符覆盖所有具体值，返回单一元素能让下游查询只判断一种全量形式。
 			return []string{"*"}
 		}
 		if _, exists := seen[value]; exists {

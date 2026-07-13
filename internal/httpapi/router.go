@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,7 +16,10 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
 
-const userIDKey = "identity.user_id"
+const (
+	userIDKey    = "identity.user_id"
+	requestIDKey = "request.id"
+)
 
 type Server struct {
 	rbac   *rbac.Service
@@ -27,7 +32,9 @@ func New(rbacService *rbac.Service, logger *slog.Logger) *Server {
 
 func (s *Server) Router() http.Handler {
 	router := gin.New()
-	router.Use(gin.Recovery(), s.requestLog())
+	// 中间件按注册顺序进入、反向退出：requestID 先准备关联编号，日志才能在请求
+	// 完成后带上同一个编号；Recovery 则兜住后续 Handler 的意外 panic。
+	router.Use(s.requestID(), s.requestLog(), gin.Recovery())
 	router.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "go-pipeline"})
 	})
@@ -50,6 +57,8 @@ func (s *Server) myPermissions(c *gin.Context) {
 }
 
 func (s *Server) myDecision(c *gin.Context) {
+	// HTTP 层只负责“取参数、调用用例、写响应”。权限规则留在 Service，
+	// 这样将来增加 gRPC 接口时不必复制一份授权逻辑。
 	decision, err := s.rbac.Decide(
 		c.Request.Context(),
 		currentUserID(c),
@@ -83,6 +92,8 @@ func (s *Server) replaceRoleScopes(c *gin.Context) {
 
 func (s *Server) require(permission string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// 认证在前一个中间件确认“是谁”，这里才判断“能否执行动作”。
+		// 依赖故障返回 500；只有查询成功且确实没有权限时才返回 403。
 		allowed, err := s.rbac.HasPermission(c.Request.Context(), currentUserID(c), permission)
 		if err != nil {
 			s.writeError(c, err)
@@ -91,7 +102,7 @@ func (s *Server) require(permission string) gin.HandlerFunc {
 		}
 		if !allowed {
 			c.JSON(http.StatusForbidden, gin.H{"error": gin.H{
-				"code": "FORBIDDEN", "message": "permission denied",
+				"code": "FORBIDDEN", "message": "permission denied", "request_id": requestID(c),
 			}})
 			c.Abort()
 			return
@@ -102,12 +113,15 @@ func (s *Server) require(permission string) gin.HandlerFunc {
 
 func (s *Server) devIdentity() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// 这是阶段化教学替身，不是生产认证：它模拟上游 Token 中间件已经验证签名，
+		// 并把可信 user_id 放入 Context。客户端自报身份在生产环境是不安全的。
 		raw := strings.TrimSpace(c.GetHeader("X-User-ID"))
 		userID, err := strconv.ParseUint(raw, 10, 64)
 		if err != nil || userID == 0 {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": gin.H{
-				"code":    "UNAUTHENTICATED",
-				"message": "development identity requires a positive X-User-ID header",
+				"code":       "UNAUTHENTICATED",
+				"message":    "development identity requires a positive X-User-ID header",
+				"request_id": requestID(c),
 			}})
 			c.Abort()
 			return
@@ -123,11 +137,35 @@ func currentUserID(c *gin.Context) uint {
 	return userID
 }
 
+func (s *Server) requestID() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		// 允许网关传入关联编号，便于跨服务查日志；没有时由当前服务生成。
+		// 限制长度可以避免恶意请求把超长 Header 写进日志。
+		requestID := strings.TrimSpace(c.GetHeader("X-Request-ID"))
+		if requestID == "" || len(requestID) > 128 {
+			requestID = newRequestID()
+		}
+		c.Set(requestIDKey, requestID)
+		c.Header("X-Request-ID", requestID)
+		c.Next()
+	}
+}
+
+func newRequestID() string {
+	var data [16]byte
+	if _, err := rand.Read(data[:]); err == nil {
+		return hex.EncodeToString(data[:])
+	}
+	// crypto/rand 极少失败；降级值仍保证有可搜索编号，且不让一次普通请求崩溃。
+	return fmt.Sprintf("fallback-%d", time.Now().UnixNano())
+}
+
 func (s *Server) requestLog() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		started := time.Now()
 		c.Next()
 		s.logger.Info("http request",
+			"request_id", requestID(c),
 			"method", c.Request.Method,
 			"path", c.Request.URL.Path,
 			"status", c.Writer.Status(),
@@ -137,6 +175,7 @@ func (s *Server) requestLog() gin.HandlerFunc {
 }
 
 func (s *Server) writeError(c *gin.Context, err error) {
+	// 对客户端只暴露稳定错误码和安全信息，完整底层错误留在服务端日志中。
 	status := http.StatusInternalServerError
 	code := "INTERNAL"
 	message := "internal server error"
@@ -149,5 +188,13 @@ func (s *Server) writeError(c *gin.Context, err error) {
 	if status >= 500 {
 		s.logger.Error("request failed", "error", err)
 	}
-	c.JSON(status, gin.H{"error": gin.H{"code": code, "message": message}})
+	c.JSON(status, gin.H{"error": gin.H{
+		"code": code, "message": message, "request_id": requestID(c),
+	}})
+}
+
+func requestID(c *gin.Context) string {
+	value, _ := c.Get(requestIDKey)
+	id, _ := value.(string)
+	return id
 }

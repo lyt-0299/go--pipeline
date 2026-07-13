@@ -33,6 +33,9 @@ type RolePermission struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
+// UserRole 和 RolePermission 都使用复合主键。复合主键既阻止重复绑定，
+// 也让一行数据准确表达“某用户拥有某角色”“某角色拥有某权限”这类关系事实。
+
 // RoleScope 将动作权限和数据边界分开，例如 environment=test。
 // 只有显式的 "*" 才表示全部范围，空集合始终表示没有范围。
 type RoleScope struct {

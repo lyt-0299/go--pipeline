@@ -12,6 +12,8 @@ import (
 var ErrRoleNotFound = errors.New("role not found")
 
 type Repository interface {
+	// Repository 只暴露 RBAC 用到的数据能力。Service 面向这个小接口编程，
+	// 单元测试可以换成 fake，未来也可以换成远程权限客户端而不改业务规则。
 	PermissionCodes(context.Context, uint) ([]string, error)
 	ScopeValues(context.Context, uint, string) ([]string, error)
 	ReplaceRoleScopes(context.Context, uint, string, []string) error
@@ -24,6 +26,8 @@ func NewGormRepository(db *gorm.DB) *GormRepository { return &GormRepository{db:
 
 func (r *GormRepository) PermissionCodes(ctx context.Context, userID uint) ([]string, error) {
 	var codes []string
+	// 查询从“用户拥有哪些角色”出发，经过角色权限关系，最后取稳定的权限码。
+	// 一个用户的多个角色可能授予同一权限，因此必须 Distinct。
 	err := r.db.WithContext(ctx).
 		Table("permissions AS p").
 		Distinct("p.code").
@@ -37,6 +41,8 @@ func (r *GormRepository) PermissionCodes(ctx context.Context, userID uint) ([]st
 
 func (r *GormRepository) ScopeValues(ctx context.Context, userID uint, resource string) ([]string, error) {
 	var values []string
+	// Scope 与 Permission 分开查询是有意设计：动作允许并不自动代表可以查看所有环境。
+	// Order 不影响授权含义，但能让 API 输出和自动化测试保持稳定。
 	err := r.db.WithContext(ctx).
 		Table("role_scopes AS rs").
 		Distinct("rs.value").
@@ -53,6 +59,8 @@ func (r *GormRepository) ReplaceRoleScopes(
 	resource string,
 	values []string,
 ) error {
+	// “替换”不是先在外面 Delete 再逐条 Create。两步放进同一事务后，任意一条
+	// 新范围插入失败都会恢复旧数据，避免角色暂时或永久丢失授权范围。
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var count int64
 		if err := tx.Model(&Role{}).Where("id = ?", roleID).Count(&count).Error; err != nil {
@@ -75,6 +83,8 @@ func (r *GormRepository) ReplaceRoleScopes(
 }
 
 func (r *GormRepository) Seed(ctx context.Context) error {
+	// Seed 允许每次启动重复执行。OnConflict DoNothing 保证已有记录不会重复，
+	// 这叫幂等：执行一次和执行多次得到相同的最终授权关系。
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		permissions := []Permission{
 			{Code: "pipeline:read", Name: "查看流水线"},
@@ -103,6 +113,7 @@ func (r *GormRepository) Seed(ctx context.Context) error {
 			return err
 		}
 
+		// admin 拥有本阶段全部动作权限；viewer 只获得读权限。
 		for _, permission := range permissions {
 			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&RolePermission{
 				RoleID: roles[0].ID, PermissionID: permission.ID,
@@ -120,6 +131,7 @@ func (r *GormRepository) Seed(ctx context.Context) error {
 			return err
 		}
 
+		// 用户 1、2 是课堂用的身份编号。这里只建立授权关系，不把它误装成完整用户中心。
 		seeds := []any{
 			&UserRole{UserID: 1, RoleID: roles[0].ID},
 			&UserRole{UserID: 2, RoleID: roles[1].ID},
