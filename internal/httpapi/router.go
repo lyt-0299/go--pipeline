@@ -13,30 +13,37 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
 
 const (
-	userIDKey    = "identity.user_id"
-	requestIDKey = "request.id"
+	userIDKey            = "identity.user_id"
+	requestIDKey         = "request.id"
+	auditActionKey       = "audit.action"
+	auditResourceTypeKey = "audit.resource_type"
+	auditResourceIDKey   = "audit.resource_id"
 )
 
 type Server struct {
 	rbac   *rbac.Service
 	nodes  *node.Service
+	audit  *audit.Service
 	logger *slog.Logger
 }
 
-func New(rbacService *rbac.Service, nodeService *node.Service, logger *slog.Logger) *Server {
-	return &Server{rbac: rbacService, nodes: nodeService, logger: logger}
+func New(rbacService *rbac.Service, nodeService *node.Service, auditService *audit.Service, logger *slog.Logger) *Server {
+	return &Server{rbac: rbacService, nodes: nodeService, audit: auditService, logger: logger}
 }
 
 func (s *Server) Router() http.Handler {
 	router := gin.New()
 	// 中间件按注册顺序进入、反向退出：requestID 先准备关联编号，日志才能在请求
 	// 完成后带上同一个编号；Recovery 则兜住后续 Handler 的意外 panic。
-	router.Use(s.requestID(), s.requestLog(), gin.Recovery())
+	// auditRequest 放在 Recovery 之前：内部 Handler 即使 panic，Recovery 写完 500 后，
+	// auditRequest 仍能看到最终状态并记录失败结果。
+	router.Use(s.requestID(), s.requestLog(), s.auditRequest(), gin.Recovery())
 	router.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "go-pipeline"})
 	})
@@ -45,10 +52,11 @@ func (s *Server) Router() http.Handler {
 	api.Use(s.devIdentity())
 	api.GET("/me/permissions", s.myPermissions)
 	api.GET("/me/decision", s.myDecision)
-	api.PUT("/roles/:id/scopes", s.require("rbac:grant"), s.replaceRoleScopes)
+	api.PUT("/roles/:id/scopes", s.withAudit("rbac.scope.replace", "role"), s.require("rbac:grant"), s.replaceRoleScopes)
 	api.GET("/nodes", s.require("node:read"), s.listNodes)
-	api.POST("/nodes", s.require("node:write"), s.createNode)
+	api.POST("/nodes", s.withAudit("node.create", "node"), s.require("node:write"), s.createNode)
 	api.POST("/nodes/:id/heartbeat", s.require("node:write"), s.heartbeatNode)
+	api.GET("/audit/events", s.require("audit:read"), s.listAuditEvents)
 	return router
 }
 
@@ -188,6 +196,8 @@ func (s *Server) writeError(c *gin.Context, err error) {
 	case errors.Is(err, rbac.ErrInvalidArgument):
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, node.ErrInvalidArgument):
+		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
+	case errors.Is(err, audit.ErrInvalidArgument):
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, rbac.ErrRoleNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "role not found"

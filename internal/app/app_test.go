@@ -62,4 +62,34 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 	if !strings.Contains(body, "test-node-01") || strings.Contains(body, "prod-node-01") {
 		t.Fatalf("scope was not applied: %s", body)
 	}
+
+	deniedRequest := httptest.NewRequest(http.MethodPost, "/api/v1/nodes", bytes.NewBufferString(
+		`{"name":"forbidden-node","address":"10.0.0.3:9000","environment":"prod"}`,
+	))
+	deniedRequest.Header.Set("Content-Type", "application/json")
+	deniedRequest.Header.Set("X-User-ID", "2")
+	deniedResponse := httptest.NewRecorder()
+	application.Handler().ServeHTTP(deniedResponse, deniedRequest)
+	if deniedResponse.Code != http.StatusForbidden {
+		t.Fatalf("denied status=%d body=%s", deniedResponse.Code, deniedResponse.Body.String())
+	}
+
+	// 两次创建应留下两条不可变审计事件；查询本身是读取动作，不重复写审计。
+	auditRequest := httptest.NewRequest(http.MethodGet, "/api/v1/audit/events?action=node.create&result=success", nil)
+	auditRequest.Header.Set("X-User-ID", "1")
+	auditResponse := httptest.NewRecorder()
+	application.Handler().ServeHTTP(auditResponse, auditRequest)
+	if auditResponse.Code != http.StatusOK || !strings.Contains(auditResponse.Body.String(), `"total":2`) {
+		t.Fatalf("audit status=%d body=%s", auditResponse.Code, auditResponse.Body.String())
+	}
+
+	failedAuditRequest := httptest.NewRequest(
+		http.MethodGet, "/api/v1/audit/events?action=node.create&result=failed&actor_id=2", nil,
+	)
+	failedAuditRequest.Header.Set("X-User-ID", "1")
+	failedAuditResponse := httptest.NewRecorder()
+	application.Handler().ServeHTTP(failedAuditResponse, failedAuditRequest)
+	if failedAuditResponse.Code != http.StatusOK || !strings.Contains(failedAuditResponse.Body.String(), `"total":1`) {
+		t.Fatalf("failed audit status=%d body=%s", failedAuditResponse.Code, failedAuditResponse.Body.String())
+	}
 }

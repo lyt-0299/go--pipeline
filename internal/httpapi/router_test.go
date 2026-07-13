@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
@@ -89,7 +90,15 @@ func testRouter() http.Handler {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	rbacService := rbac.NewService(repo)
 	nodeService := node.NewService(&apiNodeRepository{}, rbacService)
-	return New(rbacService, nodeService, logger).Router()
+	auditService := audit.NewService(&apiAuditRepository{})
+	return New(rbacService, nodeService, auditService, logger).Router()
+}
+
+type apiAuditRepository struct{}
+
+func (*apiAuditRepository) Create(context.Context, *audit.Event) error { return nil }
+func (*apiAuditRepository) List(context.Context, audit.Filter) ([]audit.Event, int64, error) {
+	return []audit.Event{}, 0, nil
 }
 
 type apiNodeRepository struct{}

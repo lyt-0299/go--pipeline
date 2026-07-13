@@ -2,13 +2,15 @@
 
 `go-pipeline` 是 Go 运维开发课程的第二个递进项目。Vblog 负责管理端和通用 Web 工程化，本项目负责流水线编排、执行节点、异步任务、Kubernetes 执行、可观测性和 Agent 通信。
 
-## stage11 能做什么
+## stage12 能做什么
 
 - 使用 Gin 提供健康检查和 RBAC API；
 - 使用 GORM + SQLite 保存角色、权限和数据范围；
 - 区分动作权限与环境范围；
 - 登记流水线执行节点，并按环境范围过滤资产列表；
 - 接收 Agent 心跳，区分期望状态与观测状态；
+- 为节点创建、范围变更及其失败结果写入不可变审计事件；
+- 按 request_id、actor、action 和 result 查询审计证据；
 - 使用 `X-User-ID` 模拟已经完成的认证结果；
 - 用 Service 单元测试和完整 HTTP 测试证明 `test` 观察员看不到 `prod` 节点。
 
@@ -73,6 +75,15 @@ curl -sS -X POST -H 'X-User-ID: 1' -H 'Content-Type: application/json' \
 ```
 
 `observed_status` 不直接存进数据库：从未心跳是 `never_seen`，两分钟内有心跳是 `online`，超过两分钟自动计算为 `offline`。`desired_state` 则保存管理员希望节点处于 `active`、`draining` 或 `disabled` 的长期意图。
+
+管理员查询节点创建审计：
+
+```bash
+curl -sS -H 'X-User-ID: 1' \
+  'http://localhost:8090/api/v1/audit/events?action=node.create&result=success'
+```
+
+审计事件只保存动作元数据，不保存请求体、响应体、Token 或流水线变量。业务响应完成后若审计写入失败，服务保留原业务结果并输出带 request_id 的错误日志；生产环境还需要为该日志配置告警和补偿链路。
 
 ## 分支路线
 

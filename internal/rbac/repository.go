@@ -91,6 +91,7 @@ func (r *GormRepository) Seed(ctx context.Context) error {
 			{Code: "pipeline:run", Name: "执行流水线"},
 			{Code: "node:read", Name: "查看执行节点"},
 			{Code: "node:write", Name: "维护执行节点"},
+			{Code: "audit:read", Name: "查看审计事件"},
 			{Code: "rbac:grant", Name: "配置角色权限"},
 		}
 		for i := range permissions {
