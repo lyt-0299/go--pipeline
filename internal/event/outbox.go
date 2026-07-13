@@ -178,14 +178,28 @@ func NewKafkaProducer(brokers []string) Producer {
 }
 
 func (p *configuredKafkaProducer) Publish(ctx context.Context, message Message) error {
-	value, _ := p.writers.LoadOrStore(message.Topic, &kafka.Writer{
-		Addr: kafka.TCP(p.brokers...), Topic: message.Topic,
-		RequiredAcks: kafka.RequireAll, Async: false,
-		AllowAutoTopicCreation: false, BatchTimeout: 10 * time.Millisecond,
-	})
+	if value, ok := p.writers.Load(message.Topic); ok {
+		return value.(*kafka.Writer).WriteMessages(ctx, kafka.Message{
+			Key: message.Key, Value: message.Value, Time: time.Now().UTC(),
+		})
+	}
+	candidate := newKafkaWriter(p.brokers, message.Topic)
+	value, loaded := p.writers.LoadOrStore(message.Topic, candidate)
+	if loaded {
+		// 并发调用可能同时创建候选 Writer；没有存进 map 的 loser 也必须关闭。
+		_ = candidate.Close()
+	}
 	return value.(*kafka.Writer).WriteMessages(ctx, kafka.Message{
 		Key: message.Key, Value: message.Value, Time: time.Now().UTC(),
 	})
+}
+
+func newKafkaWriter(brokers []string, topic string) *kafka.Writer {
+	return &kafka.Writer{
+		Addr: kafka.TCP(brokers...), Topic: topic,
+		RequiredAcks: kafka.RequireAll, Async: false,
+		AllowAutoTopicCreation: false, BatchTimeout: 10 * time.Millisecond,
+	}
 }
 
 func (p *configuredKafkaProducer) Close() error {
