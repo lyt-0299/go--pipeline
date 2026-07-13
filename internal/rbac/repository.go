@@ -94,6 +94,7 @@ func (r *GormRepository) Seed(ctx context.Context) error {
 			{Code: "audit:read", Name: "查看审计事件"},
 			{Code: "job:read", Name: "查看异步任务"},
 			{Code: "job:submit", Name: "提交异步任务"},
+			{Code: "kube:read", Name: "查看 Kubernetes 工作负载"},
 			{Code: "rbac:grant", Name: "配置角色权限"},
 		}
 		for i := range permissions {

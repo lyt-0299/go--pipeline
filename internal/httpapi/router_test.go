@@ -13,6 +13,7 @@ import (
 
 	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
+	"gitee.com/nanchu7653072/go--pipeline/internal/kube"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
@@ -83,7 +84,7 @@ func TestViewerCannotReplaceScopes(t *testing.T) {
 func testRouter() http.Handler {
 	repo := &apiRepository{
 		codes: map[uint][]string{
-			1: {"pipeline:read", "pipeline:run", "rbac:grant"},
+			1: {"pipeline:read", "pipeline:run", "rbac:grant", "kube:read"},
 			2: {"pipeline:read"},
 		},
 		scopes: map[uint][]string{1: {"*"}, 2: {"test"}},
@@ -93,7 +94,19 @@ func testRouter() http.Handler {
 	nodeService := node.NewService(&apiNodeRepository{}, rbacService)
 	auditService := audit.NewService(&apiAuditRepository{})
 	jobService := job.NewService(&apiJobRepository{}, &apiNodeRepository{}, rbacService)
-	return New(rbacService, nodeService, auditService, jobService, logger).Router()
+	kubeService, _ := kube.New("disabled", "")
+	return New(rbacService, nodeService, auditService, jobService, kubeService, logger).Router()
+}
+
+func TestDisabledKubernetesIntegrationReturns503(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/kube/namespaces/default/deployments", nil)
+	request.Header.Set("X-User-ID", "1")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
 }
 
 type apiJobRepository struct{}

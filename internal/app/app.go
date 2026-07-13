@@ -19,6 +19,7 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/config"
 	"gitee.com/nanchu7653072/go--pipeline/internal/httpapi"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
+	"gitee.com/nanchu7653072/go--pipeline/internal/kube"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
@@ -85,9 +86,14 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	jobService := job.NewService(jobRepository, nodeRepository, service)
 	worker := job.NewWorker(jobRepository, job.NewNodeSnapshotExecutor(nodeRepository), logger)
 	worker.Start(context.Background())
+	kubeService, err := kube.New(cfg.KubeMode, cfg.Kubeconfig)
+	if err != nil {
+		worker.Close()
+		return nil, fmt.Errorf("initialize kubernetes integration: %w", err)
+	}
 	return &App{
 		db: db, worker: worker,
-		handler: httpapi.New(service, nodeService, auditService, jobService, logger).Router(),
+		handler: httpapi.New(service, nodeService, auditService, jobService, kubeService, logger).Router(),
 	}, nil
 }
 

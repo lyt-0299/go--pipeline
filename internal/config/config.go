@@ -8,18 +8,22 @@ import (
 )
 
 type Config struct {
-	Addr  string
-	DBDSN string
-	Level string
+	Addr       string
+	DBDSN      string
+	Level      string
+	KubeMode   string
+	Kubeconfig string
 }
 
 func Load() (Config, error) {
 	// 课程项目给出可运行默认值，同时允许容器或 systemd 用环境变量覆盖。
 	// 配置统一在这里读取，业务包因此不需要到处调用 os.Getenv。
 	cfg := Config{
-		Addr:  envOrDefault("PIPELINE_ADDR", ":8090"),
-		DBDSN: envOrDefault("PIPELINE_DB_DSN", "data/pipeline.db"),
-		Level: strings.ToLower(envOrDefault("PIPELINE_LOG_LEVEL", "info")),
+		Addr:       envOrDefault("PIPELINE_ADDR", ":8090"),
+		DBDSN:      envOrDefault("PIPELINE_DB_DSN", "data/pipeline.db"),
+		Level:      strings.ToLower(envOrDefault("PIPELINE_LOG_LEVEL", "info")),
+		KubeMode:   strings.ToLower(envOrDefault("PIPELINE_KUBE_MODE", "disabled")),
+		Kubeconfig: strings.TrimSpace(os.Getenv("PIPELINE_KUBECONFIG")),
 	}
 	if !strings.HasPrefix(cfg.Addr, ":") && !strings.Contains(cfg.Addr, ":") {
 		return Config{}, fmt.Errorf("PIPELINE_ADDR must be host:port or :port")
@@ -28,6 +32,14 @@ func Load() (Config, error) {
 	case "debug", "info", "warn", "error":
 	default:
 		return Config{}, fmt.Errorf("unsupported PIPELINE_LOG_LEVEL %q", cfg.Level)
+	}
+	switch cfg.KubeMode {
+	case "disabled", "kubeconfig", "incluster":
+	default:
+		return Config{}, fmt.Errorf("unsupported PIPELINE_KUBE_MODE %q", cfg.KubeMode)
+	}
+	if cfg.KubeMode == "kubeconfig" && cfg.Kubeconfig == "" {
+		return Config{}, fmt.Errorf("PIPELINE_KUBECONFIG is required in kubeconfig mode")
 	}
 	return cfg, nil
 }

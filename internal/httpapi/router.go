@@ -15,6 +15,7 @@ import (
 
 	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
+	"gitee.com/nanchu7653072/go--pipeline/internal/kube"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
@@ -32,11 +33,12 @@ type Server struct {
 	nodes  *node.Service
 	audit  *audit.Service
 	jobs   *job.Service
+	kube   *kube.Service
 	logger *slog.Logger
 }
 
-func New(rbacService *rbac.Service, nodeService *node.Service, auditService *audit.Service, jobService *job.Service, logger *slog.Logger) *Server {
-	return &Server{rbac: rbacService, nodes: nodeService, audit: auditService, jobs: jobService, logger: logger}
+func New(rbacService *rbac.Service, nodeService *node.Service, auditService *audit.Service, jobService *job.Service, kubeService *kube.Service, logger *slog.Logger) *Server {
+	return &Server{rbac: rbacService, nodes: nodeService, audit: auditService, jobs: jobService, kube: kubeService, logger: logger}
 }
 
 func (s *Server) Router() http.Handler {
@@ -62,6 +64,7 @@ func (s *Server) Router() http.Handler {
 	api.GET("/jobs", s.require("job:read"), s.listJobs)
 	api.GET("/jobs/:id", s.require("job:read"), s.getJob)
 	api.POST("/jobs", s.withAudit("job.submit", "job"), s.require("job:submit"), s.submitJob)
+	api.GET("/kube/namespaces/:namespace/deployments", s.require("kube:read"), s.listDeployments)
 	return router
 }
 
@@ -206,6 +209,8 @@ func (s *Server) writeError(c *gin.Context, err error) {
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, job.ErrInvalidArgument):
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
+	case errors.Is(err, kube.ErrInvalidArgument):
+		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, rbac.ErrRoleNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "role not found"
 	case errors.Is(err, node.ErrNotFound):
@@ -218,6 +223,10 @@ func (s *Server) writeError(c *gin.Context, err error) {
 		status, code, message = http.StatusForbidden, "FORBIDDEN", "node access forbidden"
 	case errors.Is(err, job.ErrForbidden):
 		status, code, message = http.StatusForbidden, "FORBIDDEN", "job access forbidden"
+	case errors.Is(err, kube.ErrUnavailable):
+		status, code, message = http.StatusServiceUnavailable, "KUBERNETES_UNAVAILABLE", "kubernetes integration is disabled"
+	case errors.Is(err, kube.ErrDependency):
+		status, code, message = http.StatusBadGateway, "KUBERNETES_API_ERROR", "kubernetes api request failed"
 	}
 	if status >= 500 {
 		s.logger.Error("request failed", "error", err)

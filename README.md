@@ -2,7 +2,7 @@
 
 `go-pipeline` 是 Go 运维开发课程的第二个递进项目。Vblog 负责管理端和通用 Web 工程化，本项目负责流水线编排、执行节点、异步任务、Kubernetes 执行、可观测性和 Agent 通信。
 
-## stage13 能做什么
+## stage14 能做什么
 
 - 使用 Gin 提供健康检查和 RBAC API；
 - 使用 GORM + SQLite 保存角色、权限和数据范围；
@@ -13,6 +13,8 @@
 - 按 request_id、actor、action 和 result 查询审计证据；
 - 把 `node.snapshot` 请求持久化为 queued Job，由后台 Worker 认领执行；
 - 查询 queued/running/succeeded/failed 状态和安全结果，不让 HTTP 长连接等待；
+- 使用 client-go v0.36.2 通过 kubeconfig 或 Pod ServiceAccount 访问 Kubernetes API；
+- 列出指定 Namespace 的 Deployment 摘要，并用 fake clientset 测正常、非法参数和 API 故障；
 - 使用 `X-User-ID` 模拟已经完成的认证结果；
 - 用 Service 单元测试和完整 HTTP 测试证明 `test` 观察员看不到 `prod` 节点。
 
@@ -99,6 +101,19 @@ curl -sS -H 'X-User-ID: 2' 'http://localhost:8090/api/v1/jobs?status=succeeded'
 ```
 
 提交接口返回 `202 Accepted`，只承诺任务已经持久化，并不代表执行成功。当前单进程 Worker 采用数据库状态条件认领；生产多实例还需要数据库行锁或租约、陈旧 running 回收、重试预算、幂等执行和任务日志分片。
+
+Kubernetes 集成默认关闭，未配置时接口明确返回 503，普通本地开发不要求连接集群。使用本机 kubeconfig：
+
+```bash
+PIPELINE_KUBE_MODE=kubeconfig \
+PIPELINE_KUBECONFIG="$HOME/.kube/config" \
+go run ./cmd/server
+
+curl -sS -H 'X-User-ID: 1' \
+  'http://localhost:8090/api/v1/kube/namespaces/default/deployments?label_selector=app%3Dapi'
+```
+
+部署到 Pod 内时设置 `PIPELINE_KUBE_MODE=incluster`，client-go 会读取 ServiceAccount Token 和集群 CA。平台自己的 `kube:read` 只决定用户能否调用接口；ServiceAccount 的 Kubernetes RBAC 决定该进程能否向 apiserver 列出 Deployment，这两层授权不能互相替代。
 
 ## 分支路线
 
