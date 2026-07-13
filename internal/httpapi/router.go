@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
 
@@ -23,11 +24,12 @@ const (
 
 type Server struct {
 	rbac   *rbac.Service
+	nodes  *node.Service
 	logger *slog.Logger
 }
 
-func New(rbacService *rbac.Service, logger *slog.Logger) *Server {
-	return &Server{rbac: rbacService, logger: logger}
+func New(rbacService *rbac.Service, nodeService *node.Service, logger *slog.Logger) *Server {
+	return &Server{rbac: rbacService, nodes: nodeService, logger: logger}
 }
 
 func (s *Server) Router() http.Handler {
@@ -44,6 +46,9 @@ func (s *Server) Router() http.Handler {
 	api.GET("/me/permissions", s.myPermissions)
 	api.GET("/me/decision", s.myDecision)
 	api.PUT("/roles/:id/scopes", s.require("rbac:grant"), s.replaceRoleScopes)
+	api.GET("/nodes", s.require("node:read"), s.listNodes)
+	api.POST("/nodes", s.require("node:write"), s.createNode)
+	api.POST("/nodes/:id/heartbeat", s.require("node:write"), s.heartbeatNode)
 	return router
 }
 
@@ -182,8 +187,16 @@ func (s *Server) writeError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, rbac.ErrInvalidArgument):
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
+	case errors.Is(err, node.ErrInvalidArgument):
+		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, rbac.ErrRoleNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "role not found"
+	case errors.Is(err, node.ErrNotFound):
+		status, code, message = http.StatusNotFound, "NOT_FOUND", "node not found"
+	case errors.Is(err, node.ErrConflict):
+		status, code, message = http.StatusConflict, "CONFLICT", "node already exists"
+	case errors.Is(err, node.ErrForbidden):
+		status, code, message = http.StatusForbidden, "FORBIDDEN", "node access forbidden"
 	}
 	if status >= 500 {
 		s.logger.Error("request failed", "error", err)

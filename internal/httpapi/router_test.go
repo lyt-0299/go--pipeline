@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
 
@@ -85,5 +87,20 @@ func testRouter() http.Handler {
 		scopes: map[uint][]string{1: {"*"}, 2: {"test"}},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return New(rbac.NewService(repo), logger).Router()
+	rbacService := rbac.NewService(repo)
+	nodeService := node.NewService(&apiNodeRepository{}, rbacService)
+	return New(rbacService, nodeService, logger).Router()
+}
+
+type apiNodeRepository struct{}
+
+func (*apiNodeRepository) List(context.Context, node.ListQuery, node.Scope) ([]node.Node, error) {
+	return []node.Node{}, nil
+}
+func (*apiNodeRepository) Get(context.Context, uint) (node.Node, error) {
+	return node.Node{}, node.ErrNotFound
+}
+func (*apiNodeRepository) Create(context.Context, *node.Node) error { return nil }
+func (*apiNodeRepository) TouchHeartbeat(context.Context, uint, string, int, time.Time) error {
+	return nil
 }

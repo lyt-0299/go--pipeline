@@ -14,6 +14,7 @@ import (
 
 	"gitee.com/nanchu7653072/go--pipeline/internal/config"
 	"gitee.com/nanchu7653072/go--pipeline/internal/httpapi"
+	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 )
 
@@ -28,7 +29,7 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	if err := ensureSQLiteDirectory(cfg.DBDSN); err != nil {
 		return nil, err
 	}
-	db, err := gorm.Open(sqlite.Open(cfg.DBDSN), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(cfg.DBDSN), &gorm.Config{TranslateError: true})
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database: %w", err)
 	}
@@ -40,6 +41,7 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 		&rbac.UserRole{},
 		&rbac.RolePermission{},
 		&rbac.RoleScope{},
+		&node.Node{},
 	); err != nil {
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}
@@ -51,7 +53,9 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 		return nil, fmt.Errorf("seed rbac data: %w", err)
 	}
 	service := rbac.NewService(repository)
-	return &App{db: db, handler: httpapi.New(service, logger).Router()}, nil
+	nodeRepository := node.NewGormRepository(db)
+	nodeService := node.NewService(nodeRepository, service)
+	return &App{db: db, handler: httpapi.New(service, nodeService, logger).Router()}, nil
 }
 
 func (a *App) Handler() http.Handler { return a.handler }

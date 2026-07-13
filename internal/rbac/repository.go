@@ -89,6 +89,8 @@ func (r *GormRepository) Seed(ctx context.Context) error {
 		permissions := []Permission{
 			{Code: "pipeline:read", Name: "查看流水线"},
 			{Code: "pipeline:run", Name: "执行流水线"},
+			{Code: "node:read", Name: "查看执行节点"},
+			{Code: "node:write", Name: "维护执行节点"},
 			{Code: "rbac:grant", Name: "配置角色权限"},
 		}
 		for i := range permissions {
@@ -121,14 +123,16 @@ func (r *GormRepository) Seed(ctx context.Context) error {
 				return err
 			}
 		}
-		var readPermission Permission
-		if err := tx.Where("code = ?", "pipeline:read").First(&readPermission).Error; err != nil {
+		var viewerPermissions []Permission
+		if err := tx.Where("code IN ?", []string{"pipeline:read", "node:read"}).Find(&viewerPermissions).Error; err != nil {
 			return err
 		}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&RolePermission{
-			RoleID: roles[1].ID, PermissionID: readPermission.ID,
-		}).Error; err != nil {
-			return err
+		for _, permission := range viewerPermissions {
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&RolePermission{
+				RoleID: roles[1].ID, PermissionID: permission.ID,
+			}).Error; err != nil {
+				return err
+			}
 		}
 
 		// 用户 1、2 是课堂用的身份编号。这里只建立授权关系，不把它误装成完整用户中心。

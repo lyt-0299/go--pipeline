@@ -2,13 +2,15 @@
 
 `go-pipeline` 是 Go 运维开发课程的第二个递进项目。Vblog 负责管理端和通用 Web 工程化，本项目负责流水线编排、执行节点、异步任务、Kubernetes 执行、可观测性和 Agent 通信。
 
-## stage10 能做什么
+## stage11 能做什么
 
 - 使用 Gin 提供健康检查和 RBAC API；
 - 使用 GORM + SQLite 保存角色、权限和数据范围；
 - 区分动作权限与环境范围；
+- 登记流水线执行节点，并按环境范围过滤资产列表；
+- 接收 Agent 心跳，区分期望状态与观测状态；
 - 使用 `X-User-ID` 模拟已经完成的认证结果；
-- 用 Service 单元测试和 HTTP 测试证明授权边界。
+- 用 Service 单元测试和完整 HTTP 测试证明 `test` 观察员看不到 `prod` 节点。
 
 > `X-User-ID` 只用于课程开发环境。生产系统必须使用可信的 Token、会话或网关身份，绝不能相信客户端随意提交的用户编号。
 
@@ -43,6 +45,34 @@ curl -sS -X PUT -H 'X-User-ID: 1' -H 'Content-Type: application/json' \
   -d '{"resource":"environment","values":["test","staging"]}' \
   http://localhost:8090/api/v1/roles/2/scopes
 ```
+
+管理员登记两个环境的节点：
+
+```bash
+curl -sS -X POST -H 'X-User-ID: 1' -H 'Content-Type: application/json' \
+  -d '{"name":"test-node-01","address":"10.0.0.11:9000","environment":"test","capacity":2}' \
+  http://localhost:8090/api/v1/nodes
+
+curl -sS -X POST -H 'X-User-ID: 1' -H 'Content-Type: application/json' \
+  -d '{"name":"prod-node-01","address":"10.0.0.21:9000","environment":"prod","capacity":4}' \
+  http://localhost:8090/api/v1/nodes
+```
+
+用户 `2` 只有 `environment=test` 范围，因此列表不会返回生产节点：
+
+```bash
+curl -sS -H 'X-User-ID: 2' http://localhost:8090/api/v1/nodes
+```
+
+管理员模拟节点心跳：
+
+```bash
+curl -sS -X POST -H 'X-User-ID: 1' -H 'Content-Type: application/json' \
+  -d '{"agent_version":"0.1.0","capacity":2}' \
+  http://localhost:8090/api/v1/nodes/1/heartbeat
+```
+
+`observed_status` 不直接存进数据库：从未心跳是 `never_seen`，两分钟内有心跳是 `online`，超过两分钟自动计算为 `offline`。`desired_state` 则保存管理员希望节点处于 `active`、`draining` 或 `disabled` 的长期意图。
 
 ## 分支路线
 
