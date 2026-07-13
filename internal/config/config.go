@@ -14,6 +14,7 @@ type Config struct {
 	KubeMode   string
 	Kubeconfig string
 	PprofAddr  string
+	AgentToken string
 }
 
 func Load() (Config, error) {
@@ -28,6 +29,8 @@ func Load() (Config, error) {
 		// 默认空表示不启动 pprof。调试端口可暴露 goroutine、内存和运行时细节，
 		// 不应在用户未知情时跟随业务端口一起开放。
 		PprofAddr: strings.TrimSpace(os.Getenv("PIPELINE_PPROF_ADDR")),
+		// 空 Token 只表示本进程不能执行 agent.snapshot，不影响本地 node.snapshot。
+		AgentToken: strings.TrimSpace(os.Getenv("PIPELINE_AGENT_SHARED_TOKEN")),
 	}
 	if !strings.HasPrefix(cfg.Addr, ":") && !strings.Contains(cfg.Addr, ":") {
 		return Config{}, fmt.Errorf("PIPELINE_ADDR must be host:port or :port")

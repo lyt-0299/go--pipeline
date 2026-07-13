@@ -1,4 +1,4 @@
-.PHONY: run build doctor test test-race vet fmt check bench fuzz
+.PHONY: run build doctor proto test test-race vet fmt check bench fuzz
 
 VERSION ?= dev
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -15,6 +15,12 @@ build:
 	mkdir -p bin
 	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pipeline-server ./cmd/server
 	go build -trimpath -o bin/pipeline-doctor ./cmd/doctor
+	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pipeline-agent ./cmd/agent
+
+# 生成代码已提交到 gen/；修改 proto 后需先安装 buf、protoc-gen-go 和 protoc-gen-go-grpc。
+proto:
+	buf lint
+	buf generate
 
 doctor:
 	go run ./cmd/doctor
@@ -28,6 +34,7 @@ fmt:
 check:
 	$(MAKE) vet
 	$(MAKE) test-race
+	@if command -v buf >/dev/null 2>&1; then buf lint; else echo 'buf not installed; generated-code lint skipped'; fi
 
 vet:
 	go vet ./...

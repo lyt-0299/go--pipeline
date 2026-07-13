@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"gitee.com/nanchu7653072/go--pipeline/internal/agentgrpc"
 )
 
 type Executor interface {
@@ -24,23 +26,37 @@ type noopObserver struct{}
 func (noopObserver) StepFinished(string, string, time.Duration) {}
 func (noopObserver) RunFinished(string)                         {}
 
-type SnapshotExecutor struct{ nodes NodeReader }
+type SnapshotExecutor struct {
+	nodes  NodeReader
+	remote *agentgrpc.Client
+}
 
-func NewSnapshotExecutor(nodes NodeReader) *SnapshotExecutor { return &SnapshotExecutor{nodes: nodes} }
+func NewSnapshotExecutor(nodes NodeReader, remote *agentgrpc.Client) *SnapshotExecutor {
+	return &SnapshotExecutor{nodes: nodes, remote: remote}
+}
 
 func (e *SnapshotExecutor) Execute(ctx context.Context, step RunStep) (any, error) {
-	if step.Kind != StepKindNodeSnapshot {
-		return nil, fmt.Errorf("unsupported pipeline step kind %q", step.Kind)
-	}
 	target, err := e.nodes.Get(ctx, step.NodeID)
 	if err != nil {
 		return nil, fmt.Errorf("load step node: %w", err)
 	}
-	return map[string]any{
-		"node_id": target.ID, "name": target.Name, "address": target.Address,
-		"environment": target.Environment, "agent_version": target.AgentVersion,
-		"capacity": target.Capacity,
-	}, nil
+	switch step.Kind {
+	case StepKindNodeSnapshot:
+		return map[string]any{
+			"node_id": target.ID, "name": target.Name, "address": target.Address,
+			"environment": target.Environment, "agent_version": target.AgentVersion,
+			"capacity": target.Capacity,
+		}, nil
+	case StepKindAgentSnapshot:
+		if e.remote == nil {
+			return nil, fmt.Errorf("remote agent client is not configured")
+		}
+		// Node.Address 在这个 Step Kind 下表示 Agent gRPC host:port。
+		// RPC 使用 RunID/RunStepID 生成稳定 task_id，便于两端日志关联。
+		return e.remote.Snapshot(ctx, target.Address, step.RunID, step.ID)
+	default:
+		return nil, fmt.Errorf("unsupported pipeline step kind %q", step.Kind)
+	}
 }
 
 type Worker struct {

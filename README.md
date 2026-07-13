@@ -2,7 +2,7 @@
 
 `go-pipeline` 是 Go 运维开发课程的第二个递进项目。Vblog 负责管理端和通用 Web 工程化，本项目负责流水线编排、执行节点、异步任务、Kubernetes 执行、可观测性和 Agent 通信。
 
-## stage18 能做什么
+## stage19 能做什么
 
 - 使用 Gin 提供健康检查和 RBAC API；
 - 使用 GORM + SQLite 保存角色、权限和数据范围；
@@ -29,6 +29,10 @@
 - 区分 `/healthz` 进程存活、`/readyz` 数据库就绪和 `/version` 构建身份；
 - 提供 `pipeline-doctor` JSON 诊断工具，检查配置、数据目录、SQLite 只读连接和 Kubernetes 配置边界；
 - 用多阶段 Dockerfile 生成非 root 运行镜像，Compose 持久化 SQLite 并使用 readiness 健康检查；
+- 用 Protobuf 定义稳定 `AgentExecutor/Snapshot` 合同，并提交 Buf 配置与生成的 Go/gRPC 代码；
+- 提供独立 `pipeline-agent` 进程，暴露标准 gRPC health 和受 Bearer Token 保护的节点快照 RPC；
+- 增加 `agent.snapshot` 流水线步骤，按 CMDB Node.Address 调用远程 Agent，并使用 3 秒 Context 预算；
+- 用 bufconn 内存连接测试正确 Token、错误 Token 和 Pipeline Executor 的完整 RPC 路径；
 - 使用 `X-User-ID` 模拟已经完成的认证结果；
 - 用 Service 单元测试和完整 HTTP 测试证明 `test` 观察员看不到 `prod` 节点。
 
@@ -198,6 +202,49 @@ Doctor 对 SQLite 使用只读连接，并且在数据库不存在时明确失�
 ```bash
 docker compose up --build
 docker compose ps
+```
+
+### 运行 gRPC Agent 流水线
+
+stage19 的共享 Token 只是课堂身份边界，开发模式仍使用明文 HTTP/2，因此 Agent 默认只监听 `127.0.0.1`。
+生产不能将该模式直接暴露到不可信网络，应使用 TLS/mTLS、每 Agent 唯一身份和证书轮换。
+
+```bash
+export PIPELINE_AGENT_SHARED_TOKEN='replace-with-a-long-random-secret'
+make build
+
+# 终端 1
+PIPELINE_AGENT_ADDR=127.0.0.1:9091 \
+PIPELINE_AGENT_ID=agent-local-01 \
+./bin/pipeline-agent
+
+# 终端 2：server 必须使用相同 Token
+./bin/pipeline-server
+```
+
+将 Agent 登记成节点，再创建远程快照流水线：
+
+```bash
+curl -sS -X POST -H 'X-User-ID: 1' -H 'Content-Type: application/json' \
+  -d '{"name":"agent-local-01","address":"127.0.0.1:9091","environment":"test","capacity":2}' \
+  http://localhost:8090/api/v1/nodes
+
+curl -sS -X POST -H 'X-User-ID: 1' -H 'Content-Type: application/json' \
+  -d '{"name":"remote-agent-snapshot","environment":"test","steps":[
+    {"name":"read-agent-runtime","kind":"agent.snapshot","node_id":1}
+  ]}' \
+  http://localhost:8090/api/v1/pipelines
+
+curl -sS -X POST -H 'X-User-ID: 1' \
+  http://localhost:8090/api/v1/pipelines/1/runs
+curl -sS -H 'X-User-ID: 1' http://localhost:8090/api/v1/pipeline-runs/1
+```
+
+使用 Compose 时 Agent 的容器网络地址是 `agent:9091`：
+
+```bash
+export PIPELINE_AGENT_SHARED_TOKEN='replace-with-a-long-random-secret'
+docker compose up --build
 ```
 
 ## 分支路线

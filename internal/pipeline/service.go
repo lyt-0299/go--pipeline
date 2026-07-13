@@ -64,8 +64,8 @@ func (s *Service) CreateDefinition(ctx context.Context, userID uint, input Creat
 	for index, raw := range input.Steps {
 		name := strings.TrimSpace(raw.Name)
 		kind := strings.ToLower(strings.TrimSpace(raw.Kind))
-		if name == "" || kind != StepKindNodeSnapshot || raw.NodeID == 0 {
-			return Definition{}, fmt.Errorf("%w: step %d requires name, kind=%s and node_id", ErrInvalidArgument, index+1, StepKindNodeSnapshot)
+		if name == "" || !supportedStepKind(kind) || raw.NodeID == 0 {
+			return Definition{}, fmt.Errorf("%w: step %d requires name, supported kind and node_id", ErrInvalidArgument, index+1)
 		}
 		if _, exists := seenNames[name]; exists {
 			return Definition{}, fmt.Errorf("%w: duplicate step name %q", ErrInvalidArgument, name)
@@ -87,6 +87,10 @@ func (s *Service) CreateDefinition(ctx context.Context, userID uint, input Creat
 		return Definition{}, err
 	}
 	return item, nil
+}
+
+func supportedStepKind(kind string) bool {
+	return kind == StepKindNodeSnapshot || kind == StepKindAgentSnapshot
 }
 
 func (s *Service) ListDefinitions(ctx context.Context, userID uint, page, size int) (DefinitionPage, error) {

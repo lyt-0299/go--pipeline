@@ -11,7 +11,8 @@ const (
 
 	// stage15 只允许可控、可重复的节点快照步骤。不接受任意 shell，
 	// 避免课堂演示在没有命令白名单、隔离和秘钥脱敏时就变成远程命令执行器。
-	StepKindNodeSnapshot = "node.snapshot"
+	StepKindNodeSnapshot  = "node.snapshot"
+	StepKindAgentSnapshot = "agent.snapshot"
 )
 
 // Definition 保存“应该怎样执行”。Run 则是某一次执行的历史事实。

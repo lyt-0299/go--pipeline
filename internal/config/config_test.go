@@ -9,6 +9,7 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("PIPELINE_KUBE_MODE", "")
 	t.Setenv("PIPELINE_KUBECONFIG", "")
 	t.Setenv("PIPELINE_PPROF_ADDR", "")
+	t.Setenv("PIPELINE_AGENT_SHARED_TOKEN", "")
 
 	cfg, err := Load()
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 
+	"gitee.com/nanchu7653072/go--pipeline/internal/agentgrpc"
 	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
 	"gitee.com/nanchu7653072/go--pipeline/internal/config"
 	"gitee.com/nanchu7653072/go--pipeline/internal/health"
@@ -91,7 +92,8 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	pipelineService := pipeline.NewService(pipelineRepository, nodeRepository, service)
 	metrics := telemetry.New()
 	readiness := health.New(db)
-	pipelineWorker := pipeline.NewWorker(pipelineRepository, pipeline.NewSnapshotExecutor(nodeRepository), metrics, logger)
+	remoteAgent := agentgrpc.NewClient(cfg.AgentToken)
+	pipelineWorker := pipeline.NewWorker(pipelineRepository, pipeline.NewSnapshotExecutor(nodeRepository, remoteAgent), metrics, logger)
 	pipelineWorker.Start(context.Background())
 	return &App{
 		db: db, worker: worker, pipelineWorker: pipelineWorker,

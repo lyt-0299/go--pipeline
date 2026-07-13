@@ -12,6 +12,7 @@ services:
       PIPELINE_ADDR: ":8090"
       PIPELINE_DB_DSN: /app/data/pipeline.db
       PIPELINE_KUBE_MODE: disabled
+      PIPELINE_AGENT_SHARED_TOKEN: ${PIPELINE_AGENT_SHARED_TOKEN:?set PIPELINE_AGENT_SHARED_TOKEN}
     volumes:
       - pipeline-data:/app/data
     healthcheck:
@@ -20,6 +21,21 @@ services:
       timeout: 2s
       retries: 5
       start_period: 10s
+    restart: unless-stopped
+
+  agent:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+        COMMIT: ${COMMIT:-unknown}
+        BUILD_TIME: ${BUILD_TIME:-unknown}
+    entrypoint: ["/usr/local/bin/pipeline-agent"]
+    environment:
+      PIPELINE_AGENT_ADDR: ":9091"
+      PIPELINE_AGENT_ID: compose-agent-01
+      PIPELINE_AGENT_CAPACITY: "2"
+      PIPELINE_AGENT_SHARED_TOKEN: ${PIPELINE_AGENT_SHARED_TOKEN:?set PIPELINE_AGENT_SHARED_TOKEN}
     restart: unless-stopped
 
 volumes:
