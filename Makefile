@@ -1,7 +1,23 @@
-.PHONY: run test test-race vet fmt check bench fuzz
+.PHONY: run build doctor test test-race vet fmt check bench fuzz
+
+VERSION ?= dev
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS = -s -w \
+	-X gitee.com/nanchu7653072/go--pipeline/internal/buildinfo.Version=$(VERSION) \
+	-X gitee.com/nanchu7653072/go--pipeline/internal/buildinfo.Commit=$(COMMIT) \
+	-X gitee.com/nanchu7653072/go--pipeline/internal/buildinfo.BuildTime=$(BUILD_TIME)
 
 run:
 	go run ./cmd/server
+
+build:
+	mkdir -p bin
+	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/pipeline-server ./cmd/server
+	go build -trimpath -o bin/pipeline-doctor ./cmd/doctor
+
+doctor:
+	go run ./cmd/doctor
 
 test:
 	go test ./...

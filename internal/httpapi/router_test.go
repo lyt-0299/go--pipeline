@@ -58,6 +58,24 @@ func TestRequestIDKeepsGatewayValue(t *testing.T) {
 	}
 }
 
+func TestReadinessAndVersionAreOperationalEndpoints(t *testing.T) {
+	router := testRouter()
+	for _, item := range []struct {
+		path string
+		want string
+	}{
+		{path: "/readyz", want: `"status":"ready"`},
+		{path: "/version", want: `"version":"dev"`},
+	} {
+		request := httptest.NewRequest(http.MethodGet, item.path, nil)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), item.want) {
+			t.Fatalf("path=%s status=%d body=%s", item.path, response.Code, response.Body.String())
+		}
+	}
+}
+
 func TestDecisionReturnsViewerScope(t *testing.T) {
 	router := testRouter()
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/me/decision?permission=pipeline:read&resource=environment", nil)
@@ -98,8 +116,12 @@ func testRouter() http.Handler {
 	jobService := job.NewService(&apiJobRepository{}, &apiNodeRepository{}, rbacService)
 	pipelineService := pipeline.NewService(&apiPipelineRepository{}, &apiNodeRepository{}, rbacService)
 	kubeService, _ := kube.New("disabled", "")
-	return New(rbacService, nodeService, auditService, jobService, kubeService, pipelineService, telemetry.New(), logger).Router()
+	return New(rbacService, nodeService, auditService, jobService, kubeService, pipelineService, telemetry.New(), readyOK{}, logger).Router()
 }
+
+type readyOK struct{}
+
+func (readyOK) Ready(context.Context) error { return nil }
 
 func TestDisabledKubernetesIntegrationReturns503(t *testing.T) {
 	router := testRouter()

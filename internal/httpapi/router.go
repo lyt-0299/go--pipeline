@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
+	"gitee.com/nanchu7653072/go--pipeline/internal/buildinfo"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/kube"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
@@ -21,6 +23,10 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 	"gitee.com/nanchu7653072/go--pipeline/internal/telemetry"
 )
+
+type ReadinessChecker interface {
+	Ready(context.Context) error
+}
 
 const (
 	userIDKey            = "identity.user_id"
@@ -38,11 +44,12 @@ type Server struct {
 	kube      *kube.Service
 	pipelines *pipeline.Service
 	metrics   *telemetry.Metrics
+	readiness ReadinessChecker
 	logger    *slog.Logger
 }
 
-func New(rbacService *rbac.Service, nodeService *node.Service, auditService *audit.Service, jobService *job.Service, kubeService *kube.Service, pipelineService *pipeline.Service, metrics *telemetry.Metrics, logger *slog.Logger) *Server {
-	return &Server{rbac: rbacService, nodes: nodeService, audit: auditService, jobs: jobService, kube: kubeService, pipelines: pipelineService, metrics: metrics, logger: logger}
+func New(rbacService *rbac.Service, nodeService *node.Service, auditService *audit.Service, jobService *job.Service, kubeService *kube.Service, pipelineService *pipeline.Service, metrics *telemetry.Metrics, readiness ReadinessChecker, logger *slog.Logger) *Server {
+	return &Server{rbac: rbacService, nodes: nodeService, audit: auditService, jobs: jobService, kube: kubeService, pipelines: pipelineService, metrics: metrics, readiness: readiness, logger: logger}
 }
 
 func (s *Server) Router() http.Handler {
@@ -54,6 +61,17 @@ func (s *Server) Router() http.Handler {
 	router.Use(s.metricsMiddleware(), s.requestID(), s.requestLog(), s.auditRequest(), gin.Recovery())
 	router.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "go-pipeline"})
+	})
+	router.GET("/readyz", func(c *gin.Context) {
+		if err := s.readiness.Ready(c.Request.Context()); err != nil {
+			s.logger.Warn("readiness check failed", "error", err)
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "database": "unavailable"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ready", "database": "ok"})
+	})
+	router.GET("/version", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"data": buildinfo.Current()})
 	})
 	// /metrics 是 Prometheus 拉取端点，不使用课堂 X-User-ID。
 	// 生产应通过独立管理端口、NetworkPolicy 或网关限制访问。

@@ -1,0 +1,26 @@
+services:
+  pipeline:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+        COMMIT: ${COMMIT:-unknown}
+        BUILD_TIME: ${BUILD_TIME:-unknown}
+    ports:
+      - "8090:8090"
+    environment:
+      PIPELINE_ADDR: ":8090"
+      PIPELINE_DB_DSN: /app/data/pipeline.db
+      PIPELINE_KUBE_MODE: disabled
+    volumes:
+      - pipeline-data:/app/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8090/readyz"]
+      interval: 10s
+      timeout: 2s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  pipeline-data:

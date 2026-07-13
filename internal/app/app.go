@@ -17,9 +17,11 @@ import (
 
 	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
 	"gitee.com/nanchu7653072/go--pipeline/internal/config"
+	"gitee.com/nanchu7653072/go--pipeline/internal/health"
 	"gitee.com/nanchu7653072/go--pipeline/internal/httpapi"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/kube"
+	"gitee.com/nanchu7653072/go--pipeline/internal/migrate"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
@@ -59,22 +61,9 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database: %w", err)
 	}
-	// stage10 用 AutoMigrate 保持课堂启动简单；后续交付阶段会补版本化迁移，
-	// 讲清生产环境为什么不能只依赖启动时自动改表。
-	if err := db.AutoMigrate(
-		&rbac.Role{},
-		&rbac.Permission{},
-		&rbac.UserRole{},
-		&rbac.RolePermission{},
-		&rbac.RoleScope{},
-		&node.Node{},
-		&audit.Event{},
-		&job.Job{},
-		&pipeline.Definition{},
-		&pipeline.Step{},
-		&pipeline.Run{},
-		&pipeline.RunStep{},
-	); err != nil {
+	// stage18 将无历史的启动 AutoMigrate 收口为版本化迁移。
+	// 现在每一组 schema 变化都有稳定版本和已应用记录，重启不会反复执行。
+	if err := migrate.Run(context.Background(), db); err != nil {
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}
 
@@ -101,11 +90,12 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	pipelineRepository := pipeline.NewGormRepository(db)
 	pipelineService := pipeline.NewService(pipelineRepository, nodeRepository, service)
 	metrics := telemetry.New()
+	readiness := health.New(db)
 	pipelineWorker := pipeline.NewWorker(pipelineRepository, pipeline.NewSnapshotExecutor(nodeRepository), metrics, logger)
 	pipelineWorker.Start(context.Background())
 	return &App{
 		db: db, worker: worker, pipelineWorker: pipelineWorker,
-		handler: httpapi.New(service, nodeService, auditService, jobService, kubeService, pipelineService, metrics, logger).Router(),
+		handler: httpapi.New(service, nodeService, auditService, jobService, kubeService, pipelineService, metrics, readiness, logger).Router(),
 	}, nil
 }
 

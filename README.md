@@ -2,7 +2,7 @@
 
 `go-pipeline` 是 Go 运维开发课程的第二个递进项目。Vblog 负责管理端和通用 Web 工程化，本项目负责流水线编排、执行节点、异步任务、Kubernetes 执行、可观测性和 Agent 通信。
 
-## stage17 能做什么
+## stage18 能做什么
 
 - 使用 Gin 提供健康检查和 RBAC API；
 - 使用 GORM + SQLite 保存角色、权限和数据范围；
@@ -25,6 +25,10 @@
 - 用 fuzz 不变式检查 Scope 规范化始终有序、去重、小写，且 `*` 必须单独出现；
 - 用 benchmark + `-benchmem` 建立授权决策基线，而不凭感觉声称“性能很好”；
 - 把 pprof 放在默认关闭的独立管理服务器，不使用全局 DefaultServeMux，不在业务端口偷偷暴露；
+- 用 `schema_migrations` 记录版本化迁移，每组 schema 变化与已应用记录在同一事务中提交；
+- 区分 `/healthz` 进程存活、`/readyz` 数据库就绪和 `/version` 构建身份；
+- 提供 `pipeline-doctor` JSON 诊断工具，检查配置、数据目录、SQLite 只读连接和 Kubernetes 配置边界；
+- 用多阶段 Dockerfile 生成非 root 运行镜像，Compose 持久化 SQLite 并使用 readiness 健康检查；
 - 使用 `X-User-ID` 模拟已经完成的认证结果；
 - 用 Service 单元测试和完整 HTTP 测试证明 `test` 观察员看不到 `prod` 节点。
 
@@ -175,6 +179,26 @@ go tool pprof 'http://127.0.0.1:8091/debug/pprof/heap'
 
 不要在公网业务端口暴露 pprof。CPU profile 会对进程产生额外开销，应设定较短采样窗口并保留同期负载信息；
 剖析数据中也可能包含运行时结构和敏感业务线索，需按诊断资料管理。
+
+交付检查与构建：
+
+```bash
+make build
+make doctor
+./bin/pipeline-server
+
+curl -sS http://localhost:8090/healthz
+curl -sS http://localhost:8090/readyz
+curl -sS http://localhost:8090/version
+```
+
+Doctor 对 SQLite 使用只读连接，并且在数据库不存在时明确失败，不通过“诊断”命令偷偷创建空库。
+首次安装应先启动服务应用版本化迁移，再运行 Doctor 验证交付环境。
+
+```bash
+docker compose up --build
+docker compose ps
+```
 
 ## 分支路线
 
