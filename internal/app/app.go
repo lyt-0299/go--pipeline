@@ -23,6 +23,7 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
+	"gitee.com/nanchu7653072/go--pipeline/internal/telemetry"
 )
 
 type App struct {
@@ -99,11 +100,12 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	}
 	pipelineRepository := pipeline.NewGormRepository(db)
 	pipelineService := pipeline.NewService(pipelineRepository, nodeRepository, service)
-	pipelineWorker := pipeline.NewWorker(pipelineRepository, pipeline.NewSnapshotExecutor(nodeRepository), logger)
+	metrics := telemetry.New()
+	pipelineWorker := pipeline.NewWorker(pipelineRepository, pipeline.NewSnapshotExecutor(nodeRepository), metrics, logger)
 	pipelineWorker.Start(context.Background())
 	return &App{
 		db: db, worker: worker, pipelineWorker: pipelineWorker,
-		handler: httpapi.New(service, nodeService, auditService, jobService, kubeService, pipelineService, logger).Router(),
+		handler: httpapi.New(service, nodeService, auditService, jobService, kubeService, pipelineService, metrics, logger).Router(),
 	}, nil
 }
 

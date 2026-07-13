@@ -17,6 +17,7 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
+	"gitee.com/nanchu7653072/go--pipeline/internal/telemetry"
 )
 
 type apiRepository struct {
@@ -97,7 +98,7 @@ func testRouter() http.Handler {
 	jobService := job.NewService(&apiJobRepository{}, &apiNodeRepository{}, rbacService)
 	pipelineService := pipeline.NewService(&apiPipelineRepository{}, &apiNodeRepository{}, rbacService)
 	kubeService, _ := kube.New("disabled", "")
-	return New(rbacService, nodeService, auditService, jobService, kubeService, pipelineService, logger).Router()
+	return New(rbacService, nodeService, auditService, jobService, kubeService, pipelineService, telemetry.New(), logger).Router()
 }
 
 func TestDisabledKubernetesIntegrationReturns503(t *testing.T) {
@@ -108,6 +109,23 @@ func TestDisabledKubernetesIntegrationReturns503(t *testing.T) {
 	router.ServeHTTP(response, request)
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestMetricsEndpointDoesNotRequireDevelopmentIdentity(t *testing.T) {
+	router := testRouter()
+	// 先访问一个路由，再抓取指标，证明 HTTP 中间件和 /metrics 真正连通。
+	healthRequest := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	router.ServeHTTP(httptest.NewRecorder(), healthRequest)
+
+	request := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), `go_pipeline_http_requests_total{method="GET",route="/healthz",status_class="2xx"} 1`) {
+		t.Fatalf("health metric missing: %s", response.Body.String())
 	}
 }
 

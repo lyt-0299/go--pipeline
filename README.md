@@ -2,7 +2,7 @@
 
 `go-pipeline` 是 Go 运维开发课程的第二个递进项目。Vblog 负责管理端和通用 Web 工程化，本项目负责流水线编排、执行节点、异步任务、Kubernetes 执行、可观测性和 Agent 通信。
 
-## stage15 能做什么
+## stage16 能做什么
 
 - 使用 Gin 提供健康检查和 RBAC API；
 - 使用 GORM + SQLite 保存角色、权限和数据范围；
@@ -18,6 +18,9 @@
 - 创建带有 1～20 个有序步骤的流水线定义，并校验步骤节点与流水线环境一致；
 - 启动流水线 Run，在事务中复制定义版本与步骤快照，避免后续修改污染历史；
 - 由后台 Worker 严格按 position 串行执行步骤，并区分 Run 状态和 RunStep 状态；
+- 使用独立 Prometheus Registry 暴露 `/metrics`，同一进程的多个测试 App 不会重复注册 panic；
+- 记录 HTTP 请求总数、状态类别、耗时分布和 in-flight Gauge，只使用 Gin 路由模板作为标签；
+- 记录流水线终态计数和步骤耗时 Histogram，不把 run_id、request_id 等无界值放入标签；
 - 使用 `X-User-ID` 模拟已经完成的认证结果；
 - 用 Service 单元测试和完整 HTTP 测试证明 `test` 观察员看不到 `prod` 节点。
 
@@ -138,6 +141,17 @@ curl -sS -H 'X-User-ID: 1' \
 Run 接口返回 `202 Accepted`，后台 Worker 将步骤从 `queued -> running -> succeeded/failed`
 依次推进。当前为了讲清快照和状态机，只支持安全的 `node.snapshot`，不接受任意 shell。
 生产多 Worker 还需要步骤租约、超时回收、重试预算、取消传播和幂等键。
+
+抓取 Prometheus 指标：
+
+```bash
+curl -sS http://localhost:8090/metrics | grep '^go_pipeline_'
+```
+
+重点观察 `go_pipeline_http_requests_total`、`go_pipeline_http_request_duration_seconds`、
+`go_pipeline_pipeline_runs_finished_total` 和 `go_pipeline_pipeline_step_duration_seconds`。指标标签只使用方法、
+Gin 路由模板、状态类别、稳定步骤类型和结果，不使用真实 URL、用户 ID、Run ID 或 request_id。
+`/metrics` 为 Prometheus 抓取不要求课堂 `X-User-ID`，生产应用独立管理端口或网络策略限制它。
 
 ## 分支路线
 

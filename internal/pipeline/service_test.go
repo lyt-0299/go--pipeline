@@ -96,7 +96,7 @@ func TestRunCopiesStepsAndWorkerExecutesThemInOrder(t *testing.T) {
 	}
 
 	executor := &recordingExecutor{}
-	worker := NewWorker(repo, executor, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	worker := NewWorker(repo, executor, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err := worker.runOne(context.Background()); err != nil {
 		t.Fatal(err)
 	}

@@ -19,6 +19,7 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
+	"gitee.com/nanchu7653072/go--pipeline/internal/telemetry"
 )
 
 const (
@@ -36,11 +37,12 @@ type Server struct {
 	jobs      *job.Service
 	kube      *kube.Service
 	pipelines *pipeline.Service
+	metrics   *telemetry.Metrics
 	logger    *slog.Logger
 }
 
-func New(rbacService *rbac.Service, nodeService *node.Service, auditService *audit.Service, jobService *job.Service, kubeService *kube.Service, pipelineService *pipeline.Service, logger *slog.Logger) *Server {
-	return &Server{rbac: rbacService, nodes: nodeService, audit: auditService, jobs: jobService, kube: kubeService, pipelines: pipelineService, logger: logger}
+func New(rbacService *rbac.Service, nodeService *node.Service, auditService *audit.Service, jobService *job.Service, kubeService *kube.Service, pipelineService *pipeline.Service, metrics *telemetry.Metrics, logger *slog.Logger) *Server {
+	return &Server{rbac: rbacService, nodes: nodeService, audit: auditService, jobs: jobService, kube: kubeService, pipelines: pipelineService, metrics: metrics, logger: logger}
 }
 
 func (s *Server) Router() http.Handler {
@@ -49,10 +51,13 @@ func (s *Server) Router() http.Handler {
 	// 完成后带上同一个编号；Recovery 则兜住后续 Handler 的意外 panic。
 	// auditRequest 放在 Recovery 之前：内部 Handler 即使 panic，Recovery 写完 500 后，
 	// auditRequest 仍能看到最终状态并记录失败结果。
-	router.Use(s.requestID(), s.requestLog(), s.auditRequest(), gin.Recovery())
+	router.Use(s.metricsMiddleware(), s.requestID(), s.requestLog(), s.auditRequest(), gin.Recovery())
 	router.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "go-pipeline"})
 	})
+	// /metrics 是 Prometheus 拉取端点，不使用课堂 X-User-ID。
+	// 生产应通过独立管理端口、NetworkPolicy 或网关限制访问。
+	router.GET("/metrics", gin.WrapH(s.metrics.Handler()))
 
 	api := router.Group("/api/v1")
 	api.Use(s.devIdentity())
@@ -72,6 +77,17 @@ func (s *Server) Router() http.Handler {
 	api.POST("/pipelines/:id/runs", s.withAudit("pipeline.run", "pipeline_run"), s.require("pipeline:run"), s.startPipelineRun)
 	api.GET("/pipeline-runs/:id", s.require("pipeline:read"), s.getPipelineRun)
 	return router
+}
+
+func (s *Server) metricsMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		started := time.Now()
+		s.metrics.HTTPStarted()
+		c.Next()
+		// FullPath 返回 /jobs/:id 这样的路由模板，而不是带真实 ID 的 URL。
+		// 这是防止 Prometheus 高基数时序的最重要边界之一。
+		s.metrics.HTTPFinished(c.Request.Method, c.FullPath(), c.Writer.Status(), time.Since(started))
+	}
 }
 
 func (s *Server) myPermissions(c *gin.Context) {
