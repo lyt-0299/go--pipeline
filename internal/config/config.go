@@ -13,6 +13,7 @@ type Config struct {
 	Level      string
 	KubeMode   string
 	Kubeconfig string
+	PprofAddr  string
 }
 
 func Load() (Config, error) {
@@ -24,6 +25,9 @@ func Load() (Config, error) {
 		Level:      strings.ToLower(envOrDefault("PIPELINE_LOG_LEVEL", "info")),
 		KubeMode:   strings.ToLower(envOrDefault("PIPELINE_KUBE_MODE", "disabled")),
 		Kubeconfig: strings.TrimSpace(os.Getenv("PIPELINE_KUBECONFIG")),
+		// 默认空表示不启动 pprof。调试端口可暴露 goroutine、内存和运行时细节，
+		// 不应在用户未知情时跟随业务端口一起开放。
+		PprofAddr: strings.TrimSpace(os.Getenv("PIPELINE_PPROF_ADDR")),
 	}
 	if !strings.HasPrefix(cfg.Addr, ":") && !strings.Contains(cfg.Addr, ":") {
 		return Config{}, fmt.Errorf("PIPELINE_ADDR must be host:port or :port")
@@ -40,6 +44,12 @@ func Load() (Config, error) {
 	}
 	if cfg.KubeMode == "kubeconfig" && cfg.Kubeconfig == "" {
 		return Config{}, fmt.Errorf("PIPELINE_KUBECONFIG is required in kubeconfig mode")
+	}
+	if cfg.PprofAddr != "" && !strings.HasPrefix(cfg.PprofAddr, ":") && !strings.Contains(cfg.PprofAddr, ":") {
+		return Config{}, fmt.Errorf("PIPELINE_PPROF_ADDR must be host:port, :port, or empty")
+	}
+	if cfg.PprofAddr != "" && cfg.PprofAddr == cfg.Addr {
+		return Config{}, fmt.Errorf("PIPELINE_PPROF_ADDR must differ from PIPELINE_ADDR")
 	}
 	return cfg, nil
 }

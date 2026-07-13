@@ -12,7 +12,13 @@ import (
 
 	"gitee.com/nanchu7653072/go--pipeline/internal/app"
 	"gitee.com/nanchu7653072/go--pipeline/internal/config"
+	"gitee.com/nanchu7653072/go--pipeline/internal/diagnostics"
 )
+
+type serverResult struct {
+	name string
+	err  error
+}
 
 func main() {
 	// 配置先于任何外部依赖加载。这样地址或日志级别写错时，程序会“快速失败”，
@@ -40,13 +46,26 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	// ListenAndServe 会一直阻塞，所以放进 goroutine；容量为 1 的 channel 让 goroutine
-	// 即使恰好在主流程退出时上报错误，也不会因为没人接收而永久阻塞。
-	errCh := make(chan error, 1)
+	// pprof 只在显式配置时启动独立服务器，不挂在业务 Router 上。
+	// 这样给业务端口配置公网 Ingress 时，不会顺手暴露运行时剖析数据。
+	var diagnosticServer *http.Server
+	if cfg.PprofAddr != "" {
+		diagnosticServer = diagnostics.NewServer(cfg.PprofAddr)
+	}
+
+	// 最多两个服务器各上报一次停止结果，因此 channel 容量为 2。
+	// 主 goroutine 退出时，服务器 goroutine 也不会因无人接收而泄漏。
+	resultCh := make(chan serverResult, 2)
 	go func() {
 		logger.Info("pipeline server started", "addr", cfg.Addr, "db", cfg.DBDSN)
-		errCh <- server.ListenAndServe()
+		resultCh <- serverResult{name: "public", err: server.ListenAndServe()}
 	}()
+	if diagnosticServer != nil {
+		go func() {
+			logger.Info("diagnostics server started", "addr", cfg.PprofAddr)
+			resultCh <- serverResult{name: "diagnostics", err: diagnosticServer.ListenAndServe()}
+		}()
+	}
 
 	signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -55,10 +74,11 @@ func main() {
 	select {
 	case <-signalCtx.Done():
 		logger.Info("shutdown signal received")
-	case err := <-errCh:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("http server stopped unexpectedly", "error", err)
-			return
+	case result := <-resultCh:
+		if result.err != nil && !errors.Is(result.err, http.ErrServerClosed) {
+			// 端口被占用时不直接 return：另一个服务器可能已经启动。
+			// 统一进入 Shutdown，避免留下一个“只启动一半”的进程。
+			logger.Error("server stopped unexpectedly", "server", result.name, "error", result.err)
 		}
 	}
 
@@ -68,5 +88,10 @@ func main() {
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error("graceful shutdown failed", "error", err)
+	}
+	if diagnosticServer != nil {
+		if err := diagnosticServer.Shutdown(shutdownCtx); err != nil {
+			logger.Error("diagnostics shutdown failed", "error", err)
+		}
 	}
 }

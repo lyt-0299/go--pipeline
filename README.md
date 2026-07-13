@@ -2,7 +2,7 @@
 
 `go-pipeline` 是 Go 运维开发课程的第二个递进项目。Vblog 负责管理端和通用 Web 工程化，本项目负责流水线编排、执行节点、异步任务、Kubernetes 执行、可观测性和 Agent 通信。
 
-## stage16 能做什么
+## stage17 能做什么
 
 - 使用 Gin 提供健康检查和 RBAC API；
 - 使用 GORM + SQLite 保存角色、权限和数据范围；
@@ -21,6 +21,10 @@
 - 使用独立 Prometheus Registry 暴露 `/metrics`，同一进程的多个测试 App 不会重复注册 panic；
 - 记录 HTTP 请求总数、状态类别、耗时分布和 in-flight Gauge，只使用 Gin 路由模板作为标签；
 - 记录流水线终态计数和步骤耗时 Histogram，不把 run_id、request_id 等无界值放入标签；
+- 用统一 Makefile 入口执行 vet、race、benchmark 和有时间预算的 fuzz 测试；
+- 用 fuzz 不变式检查 Scope 规范化始终有序、去重、小写，且 `*` 必须单独出现；
+- 用 benchmark + `-benchmem` 建立授权决策基线，而不凭感觉声称“性能很好”；
+- 把 pprof 放在默认关闭的独立管理服务器，不使用全局 DefaultServeMux，不在业务端口偷偷暴露；
 - 使用 `X-User-ID` 模拟已经完成的认证结果；
 - 用 Service 单元测试和完整 HTTP 测试证明 `test` 观察员看不到 `prod` 节点。
 
@@ -152,6 +156,25 @@ curl -sS http://localhost:8090/metrics | grep '^go_pipeline_'
 `go_pipeline_pipeline_runs_finished_total` 和 `go_pipeline_pipeline_step_duration_seconds`。指标标签只使用方法、
 Gin 路由模板、状态类别、稳定步骤类型和结果，不使用真实 URL、用户 ID、Run ID 或 request_id。
 `/metrics` 为 Prometheus 抓取不要求课堂 `X-User-ID`，生产应用独立管理端口或网络策略限制它。
+
+执行第 17 阶段质量门禁：
+
+```bash
+make check       # go vet + 全包 race 测试
+make bench       # 授权决策 benchmark 和每次分配
+make fuzz        # 对 Scope 规范化执行 5 秒 fuzz
+```
+
+pprof 默认不启动。只在本机或受控内网临时开启独立端口：
+
+```bash
+PIPELINE_PPROF_ADDR=127.0.0.1:8091 go run ./cmd/server
+go tool pprof 'http://127.0.0.1:8091/debug/pprof/profile?seconds=30'
+go tool pprof 'http://127.0.0.1:8091/debug/pprof/heap'
+```
+
+不要在公网业务端口暴露 pprof。CPU profile 会对进程产生额外开销，应设定较短采样窗口并保留同期负载信息；
+剖析数据中也可能包含运行时结构和敏感业务线索，需按诊断资料管理。
 
 ## 分支路线
 

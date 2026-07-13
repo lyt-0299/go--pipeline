@@ -8,6 +8,7 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("PIPELINE_LOG_LEVEL", "")
 	t.Setenv("PIPELINE_KUBE_MODE", "")
 	t.Setenv("PIPELINE_KUBECONFIG", "")
+	t.Setenv("PIPELINE_PPROF_ADDR", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -15,6 +16,14 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.Addr != ":8090" || cfg.DBDSN != "data/pipeline.db" || cfg.Level != "info" || cfg.KubeMode != "disabled" {
 		t.Fatalf("unexpected defaults: %#v", cfg)
+	}
+}
+
+func TestLoadRejectsPprofOnPublicServerAddress(t *testing.T) {
+	t.Setenv("PIPELINE_ADDR", ":8090")
+	t.Setenv("PIPELINE_PPROF_ADDR", ":8090")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected pprof and public address conflict")
 	}
 }
 
