@@ -81,3 +81,58 @@ func TestOutboxWorkerPersistsRetryAfterPublishFailure(t *testing.T) {
 		t.Fatalf("event=%#v", item)
 	}
 }
+
+func TestClaimRecoversExpiredPublishingLease(t *testing.T) {
+	db := newOutboxDB(t)
+	now := time.Date(2026, time.July, 13, 10, 0, 0, 0, time.UTC)
+	expiredAt := now.Add(-time.Second)
+	item := Outbox{
+		ID: "expired-event", Topic: "pipeline.events", EventType: "pipeline.run.finished.v1",
+		AggregateType: "pipeline_run", AggregateID: "21", MessageKey: "21", Payload: `{}`,
+		Status: StatusPublishing, Attempts: 1, LockToken: "dead-worker-token",
+		LockedUntil: &expiredAt, NextAttemptAt: now.Add(time.Hour), CreatedAt: now.Add(-time.Minute),
+	}
+	if err := db.Create(&item).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// publishing 租约已经过期时，新 Dispatcher 必须能重新领取，而不是让事件永久卡住。
+	claimed, err := NewGormRepository(db).Claim(context.Background(), now, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed.ID != item.ID || claimed.Attempts != 2 || claimed.LockToken == item.LockToken {
+		t.Fatalf("claimed=%#v", claimed)
+	}
+	if claimed.LockedUntil == nil || !claimed.LockedUntil.Equal(now.Add(15*time.Second)) {
+		t.Fatalf("locked_until=%v", claimed.LockedUntil)
+	}
+}
+
+func TestStalePublisherCannotFinishNewOwnersLease(t *testing.T) {
+	db := newOutboxDB(t)
+	now := time.Date(2026, time.July, 13, 10, 0, 0, 0, time.UTC)
+	lockedUntil := now.Add(15 * time.Second)
+	item := Outbox{
+		ID: "owned-event", Topic: "pipeline.events", EventType: "pipeline.run.finished.v1",
+		AggregateType: "pipeline_run", AggregateID: "22", MessageKey: "22", Payload: `{}`,
+		Status: StatusPublishing, Attempts: 2, LockToken: "new-owner-token",
+		LockedUntil: &lockedUntil, NextAttemptAt: now, CreatedAt: now.Add(-time.Minute),
+	}
+	if err := db.Create(&item).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 旧 Dispatcher 即使晚到，也不能用过期 token 把新 owner 的事件标成 published。
+	err := NewGormRepository(db).MarkPublished(context.Background(), item.ID, "old-owner-token", now)
+	if err == nil {
+		t.Fatal("expected stale outbox lease error")
+	}
+	var stored Outbox
+	if err := db.First(&stored, "id = ?", item.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != StatusPublishing || stored.LockToken != "new-owner-token" || stored.PublishedAt != nil {
+		t.Fatalf("stale publisher changed event: %#v", stored)
+	}
+}
