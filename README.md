@@ -7,7 +7,7 @@
 - 使用 Gin 提供健康检查和 RBAC API；
 - 使用 GORM + SQLite 保存角色、权限和数据范围；
 - 区分动作权限与环境范围；
-- 登记流水线执行节点，并按环境范围过滤资产列表；
+- 登记流水线执行节点，通过 `cmdb_asset_id` 关联 Vblog 的 CMDB Host，并按环境范围过滤节点列表；
 - 接收 Agent 心跳，区分期望状态与观测状态；
 - 为节点创建、范围变更及其失败结果写入不可变审计事件；
 - 按 request_id、actor、action 和 result 查询审计证据；
@@ -52,11 +52,11 @@ curl -sS -X PUT -H 'X-User-ID: 1' -H 'Content-Type: application/json' \
 
 ```bash
 curl -sS -X POST -H 'X-User-ID: 1' -H 'Content-Type: application/json' \
-  -d '{"name":"test-node-01","address":"10.0.0.11:9000","environment":"test","capacity":2}' \
+  -d '{"cmdb_asset_id":101,"name":"test-node-01","address":"10.0.0.11:9000","environment":"test","capacity":2}' \
   http://localhost:8090/api/v1/nodes
 
 curl -sS -X POST -H 'X-User-ID: 1' -H 'Content-Type: application/json' \
-  -d '{"name":"prod-node-01","address":"10.0.0.21:9000","environment":"prod","capacity":4}' \
+  -d '{"cmdb_asset_id":202,"name":"prod-node-01","address":"10.0.0.21:9000","environment":"prod","capacity":4}' \
   http://localhost:8090/api/v1/nodes
 ```
 
@@ -84,6 +84,8 @@ curl -sS -H 'X-User-ID: 1' \
 ```
 
 审计事件只保存动作元数据，不保存请求体、响应体、Token 或流水线变量。业务响应完成后若审计写入失败，服务保留原业务结果并输出带 request_id 的错误日志；生产环境还需要为该日志配置告警和补偿链路。
+
+`cmdb_asset_id` 是跨仓库的逻辑引用：go-pipeline 只保存 Vblog CMDB Host 的稳定 ID，不导入 Vblog 包，也不共享它的 GORM Model。当前阶段校验它必须为正整数；真实存在性和环境一致性应由后续类型化 Vblog 客户端确认，不能建立跨数据库外键。
 
 ## 分支路线
 

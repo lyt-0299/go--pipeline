@@ -38,6 +38,7 @@ type Service struct {
 }
 
 type CreateInput struct {
+	CMDBAssetID uint              `json:"cmdb_asset_id" binding:"required"`
 	Name        string            `json:"name" binding:"required,max=64"`
 	Address     string            `json:"address" binding:"required,max=255"`
 	Environment string            `json:"environment" binding:"required,max=64"`
@@ -86,6 +87,9 @@ func (s *Service) Create(ctx context.Context, userID uint, input CreateInput) (N
 	input.Name = strings.ToLower(strings.TrimSpace(input.Name))
 	input.Address = strings.TrimSpace(input.Address)
 	input.Environment = strings.ToLower(strings.TrimSpace(input.Environment))
+	if input.CMDBAssetID == 0 {
+		return Node{}, fmt.Errorf("%w: cmdb_asset_id must be a positive integer", ErrInvalidArgument)
+	}
 	if !namePattern.MatchString(input.Name) {
 		return Node{}, fmt.Errorf("%w: node name must be 3-64 lowercase letters, digits or hyphens", ErrInvalidArgument)
 	}
@@ -110,7 +114,8 @@ func (s *Service) Create(ctx context.Context, userID uint, input CreateInput) (N
 		return Node{}, ErrForbidden
 	}
 	item := Node{
-		Name: input.Name, Address: input.Address, Environment: input.Environment,
+		CMDBAssetID: input.CMDBAssetID,
+		Name:        input.Name, Address: input.Address, Environment: input.Environment,
 		DesiredState: DesiredActive, Labels: copyLabels(input.Labels), Capacity: input.Capacity,
 	}
 	if err := s.repo.Create(ctx, &item); err != nil {
