@@ -99,9 +99,17 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 		return nil, fmt.Errorf("start job worker: %w", err)
 	}
 	pipelineRepository := pipeline.NewGormRepository(db)
-	pipelineService := pipeline.NewService(pipelineRepository, nodeRepository, service)
-	pipelineWorker := pipeline.NewWorker(pipelineRepository, pipeline.NewSnapshotExecutor(nodeRepository), logger)
-	pipelineWorker.Start(context.Background())
+	pipelineService := pipeline.NewService(
+		pipelineRepository, nodeRepository, service, kubeRunner.Environment(),
+	)
+	pipelineWorker := pipeline.NewWorker(
+		pipelineRepository, pipeline.NewExecutor(nodeRepository, kubeRunner), logger,
+	)
+	if err := pipelineWorker.Start(context.Background()); err != nil {
+		worker.Close()
+		closeDatabase(db)
+		return nil, fmt.Errorf("start pipeline worker: %w", err)
+	}
 	return &App{
 		db: db, worker: worker, pipelineWorker: pipelineWorker,
 		handler: httpapi.New(service, nodeService, jobService, kubeRunner, pipelineService, logger).Router(),

@@ -76,6 +76,7 @@ func (s *Server) Router() http.Handler {
 	api.GET("/pipelines", s.require("pipeline:read"), s.listPipelines)
 	api.POST("/pipelines", s.require("pipeline:write"), s.createPipeline)
 	api.POST("/pipelines/:id/runs", s.require("pipeline:run"), s.startPipelineRun)
+	api.POST("/release-runs", s.require("pipeline:run"), s.startReleaseRun)
 	api.GET("/pipeline-runs/:id", s.require("pipeline:read"), s.getPipelineRun)
 	return router
 }
@@ -219,6 +220,8 @@ func (s *Server) writeError(c *gin.Context, err error) {
 		status, code, message = http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "job payload is too large"
 	case errors.Is(err, errKubePayloadTooLarge):
 		status, code, message = http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "kubernetes payload is too large"
+	case errors.Is(err, errPipelinePayloadTooLarge):
+		status, code, message = http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "pipeline payload is too large"
 	case errors.Is(err, rbac.ErrInvalidArgument):
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, node.ErrInvalidArgument):

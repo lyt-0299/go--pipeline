@@ -20,6 +20,8 @@
 - 创建带有 1～20 个有序步骤的流水线定义，并校验步骤节点与流水线环境一致；
 - 启动流水线 Run，在事务中复制定义版本与步骤快照，避免后续修改污染历史；
 - 由后台 Worker 严格按 position 串行执行步骤，并区分 Run 状态和 RunStep 状态；
+- 通过 `POST /api/v1/release-runs` 以唯一 `external_key` 幂等创建发布 Run；
+- 执行 `kube.deployment.image` 步骤，并等待目标 generation 的 rollout 完成；
 - 使用 `X-User-ID` 模拟已经完成的认证结果；
 - 用 Service 单元测试和完整 HTTP 测试证明 `test` 观察员看不到 `prod` 节点。
 
@@ -143,8 +145,10 @@ curl -sS -H 'X-User-ID: 1' \
 ```
 
 Run 接口返回 `202 Accepted`，后台 Worker 将步骤从 `queued -> running -> succeeded/failed`
-依次推进。当前为了讲清快照和状态机，只支持安全的 `node.snapshot`，不接受任意 shell。
-生产多 Worker 还需要步骤租约、超时回收、重试预算、取消传播和幂等键。
+依次推进。通用 Definition 入口只接受安全的 `node.snapshot`，Vblog 发布中心使用专门的
+`release-runs` 合同创建 `kube.deployment.image` 步骤；两条入口都不接受任意 shell。
+发布 Run 的 `external_key` 已提供业务幂等，生产多 Worker 仍需要步骤租约、超时回收、
+重试预算、用户取消传播和 fencing token。
 
 ## 分支路线
 

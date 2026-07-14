@@ -205,6 +205,22 @@ func TestPatchDeploymentRejectsOversizedBody(t *testing.T) {
 	}
 }
 
+func TestReleaseRunRejectsUnknownJSONField(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/release-runs", strings.NewReader(
+		`{"external_key":"vblog-release:1","environment":"test","namespace":"demo",`+
+			`"deployment":"api","container":"app","image":"registry/api@sha256:`+
+			strings.Repeat("a", 64)+`","unexpected":true}`,
+	))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-User-ID", "1")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "INVALID_ARGUMENT") {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
 func TestPatchDeploymentRejectsUnknownFields(t *testing.T) {
 	router := testRouter()
 	request := httptest.NewRequest(
@@ -264,12 +280,15 @@ func (*apiPipelineRepository) ListDefinitions(context.Context, pipeline.Definiti
 func (*apiPipelineRepository) CreateRun(context.Context, pipeline.Definition, uint, string) (pipeline.Run, error) {
 	return pipeline.Run{}, nil
 }
+func (*apiPipelineRepository) CreateReleaseRun(context.Context, pipeline.ReleaseRunSnapshot) (pipeline.Run, bool, error) {
+	return pipeline.Run{}, true, nil
+}
 func (*apiPipelineRepository) GetRun(context.Context, uint) (pipeline.Run, error) {
 	return pipeline.Run{}, pipeline.ErrNotFound
 }
 func (*apiPipelineRepository) ClaimNextStep(context.Context, time.Time) (pipeline.Run, pipeline.RunStep, error) {
 	return pipeline.Run{}, pipeline.RunStep{}, pipeline.ErrNoStep
 }
-func (*apiPipelineRepository) FinishStep(context.Context, uint, uint, string, string, string, time.Time) error {
+func (*apiPipelineRepository) FinishStep(context.Context, uint, uint, pipeline.StepOutcome, time.Time) error {
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"gorm.io/driver/sqlite"
@@ -35,7 +36,7 @@ func (n testNodes) Get(_ context.Context, id uint) (node.Node, error) {
 
 func newTestRepository(t *testing.T) *GormRepository {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{TranslateError: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,6 +73,17 @@ func TestCreateDefinitionValidatesNodeEnvironmentAndOrder(t *testing.T) {
 	})
 	if !errors.Is(err, ErrForbidden) {
 		t.Fatalf("expected scope denial before node use, got %v", err)
+	}
+
+	wideService := NewService(repo, testNodes{
+		1: {ID: 1, Name: "test-a", Environment: "test"},
+	}, testAuthorizer{allowed: true, scope: []string{"*"}})
+	_, err = wideService.CreateDefinition(context.Background(), 7, CreateDefinitionInput{
+		Name: "wrong-node-environment", Environment: "prod",
+		Steps: []StepInput{{Name: "snapshot", Kind: StepKindNodeSnapshot, NodeID: 1}},
+	})
+	if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "belongs to test") {
+		t.Fatalf("expected node environment validation, got %v", err)
 	}
 }
 
@@ -124,4 +136,83 @@ type recordingExecutor struct{ positions []int }
 func (e *recordingExecutor) Execute(_ context.Context, step RunStep) (any, error) {
 	e.positions = append(e.positions, step.Position)
 	return map[string]any{"position": step.Position}, nil
+}
+
+func TestStartReleaseRunIsIdempotentAndFreezesParameters(t *testing.T) {
+	repo := newTestRepository(t)
+	service := NewService(
+		repo, testNodes{}, testAuthorizer{allowed: true, scope: []string{"test"}}, "test",
+	)
+	input := StartReleaseRunInput{
+		ExternalKey: "vblog-release:42", Environment: "test",
+		Namespace: "demo", Deployment: "vblog", Container: "app",
+		Image: "registry.example/vblog@sha256:" + strings.Repeat("a", 64),
+	}
+	first, created, err := service.StartReleaseRun(context.Background(), 7, "request-a", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created || first.ExternalKey == nil || *first.ExternalKey != input.ExternalKey || len(first.Steps) != 1 {
+		t.Fatalf("first run=%#v created=%v", first, created)
+	}
+	second, created, err := service.StartReleaseRun(context.Background(), 7, "request-b", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created || second.ID != first.ID || second.RequestID != "request-a" {
+		t.Fatalf("idempotent replay created=%v first=%#v second=%#v", created, first, second)
+	}
+	if !strings.Contains(first.Steps[0].Parameters, `"deployment":"vblog"`) ||
+		!strings.Contains(first.Steps[0].Parameters, `"image":"registry.example/vblog@sha256:`) {
+		t.Fatalf("step parameters were not frozen: %q", first.Steps[0].Parameters)
+	}
+}
+
+func TestWorkerFailureCancelsRemainingSteps(t *testing.T) {
+	repo := newTestRepository(t)
+	definition := Definition{
+		Name: "stop-on-failure", Environment: "test", Version: 1, Enabled: true, CreatedBy: 1,
+		Steps: []Step{
+			{Position: 1, Name: "first", Kind: StepKindNodeSnapshot, NodeID: 1},
+			{Position: 2, Name: "second", Kind: StepKindNodeSnapshot, NodeID: 2},
+		},
+	}
+	if err := repo.CreateDefinition(context.Background(), &definition); err != nil {
+		t.Fatal(err)
+	}
+	run, err := repo.CreateRun(context.Background(), definition, 1, "failure-request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := NewWorker(repo, failingExecutor{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := worker.runOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	finished, err := repo.GetRun(context.Background(), run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished.Status != StatusFailed || finished.ErrorCode != ErrorCodeExecutionFailed {
+		t.Fatalf("run=%#v", finished)
+	}
+	if finished.Steps[0].Status != StatusFailed || finished.Steps[1].Status != StatusCanceled {
+		t.Fatalf("steps=%#v", finished.Steps)
+	}
+	if _, _, err := repo.ClaimNextStep(context.Background(), finished.UpdatedAt); !errors.Is(err, ErrNoStep) {
+		t.Fatalf("failed run must not expose another step: %v", err)
+	}
+}
+
+type failingExecutor struct{}
+
+func (failingExecutor) Execute(context.Context, RunStep) (any, error) {
+	return nil, errors.New("secret backend detail must stay in logs")
+}
+
+func TestWorkerCannotStartAfterClose(t *testing.T) {
+	worker := NewWorker(newTestRepository(t), &recordingExecutor{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	worker.Close()
+	if err := worker.Start(context.Background()); !errors.Is(err, ErrWorkerClosed) {
+		t.Fatalf("start after close error=%v", err)
+	}
 }

@@ -198,6 +198,51 @@ func TestUpdateDeploymentImagePreservesStatusErrorInChain(t *testing.T) {
 	}
 }
 
+func TestWaitDeploymentRolloutObservesTargetGenerationAndAvailability(t *testing.T) {
+	replicas := int32(2)
+	pending := testDeployment("example/api:v2")
+	pending.Generation = 3
+	pending.Spec.Replicas = &replicas
+	pending.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: 2, UpdatedReplicas: 1, AvailableReplicas: 1, UnavailableReplicas: 1,
+	}
+	ready := pending.DeepCopy()
+	ready.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: 3, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2,
+	}
+	adapter := &rolloutSequenceAdapter{items: []*appsv1.Deployment{pending, ready}}
+	runner := &Runner{
+		adapter: adapter, timeout: time.Second, pollInterval: time.Millisecond, environment: "test",
+	}
+
+	result, err := runner.WaitDeploymentRollout(context.Background(), WaitRolloutInput{
+		Namespace: "test", Name: "api", Generation: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adapter.gets != 2 || result.ObservedGeneration != 3 || result.AvailableReplicas != 2 || result.UnavailableReplicas != 0 {
+		t.Fatalf("gets=%d result=%#v", adapter.gets, result)
+	}
+}
+
+func TestWaitDeploymentRolloutStopsOnContextDeadline(t *testing.T) {
+	pending := testDeployment("example/api:v2")
+	pending.Status = appsv1.DeploymentStatus{ObservedGeneration: 1}
+	adapter := &rolloutSequenceAdapter{items: []*appsv1.Deployment{pending}}
+	runner := &Runner{
+		adapter: adapter, timeout: time.Second, pollInterval: time.Millisecond, environment: "test",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	_, err := runner.WaitDeploymentRollout(ctx, WaitRolloutInput{
+		Namespace: "test", Name: "api", Generation: 2,
+	})
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("error=%v", err)
+	}
+}
+
 func TestListDeploymentsMapsDeadline(t *testing.T) {
 	adapter := &blockingAdapter{}
 	runner := &Runner{adapter: adapter, timeout: 5 * time.Millisecond, environment: "test"}
@@ -235,6 +280,26 @@ func (*blockingAdapter) GetDeployment(context.Context, string, string) (*appsv1.
 	return nil, errors.New("not implemented")
 }
 func (*blockingAdapter) UpdateDeployment(context.Context, string, *appsv1.Deployment) (*appsv1.Deployment, error) {
+	return nil, errors.New("not implemented")
+}
+
+type rolloutSequenceAdapter struct {
+	items []*appsv1.Deployment
+	gets  int
+}
+
+func (*rolloutSequenceAdapter) ListDeployments(context.Context, string, metav1.ListOptions) (*appsv1.DeploymentList, error) {
+	return nil, errors.New("not implemented")
+}
+func (a *rolloutSequenceAdapter) GetDeployment(context.Context, string, string) (*appsv1.Deployment, error) {
+	index := a.gets
+	if index >= len(a.items) {
+		index = len(a.items) - 1
+	}
+	a.gets++
+	return a.items[index].DeepCopy(), nil
+}
+func (*rolloutSequenceAdapter) UpdateDeployment(context.Context, string, *appsv1.Deployment) (*appsv1.Deployment, error) {
 	return nil, errors.New("not implemented")
 }
 

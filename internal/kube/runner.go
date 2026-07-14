@@ -58,16 +58,18 @@ type ContainerImage struct {
 }
 
 type DeploymentSummary struct {
-	Namespace         string           `json:"namespace"`
-	Name              string           `json:"name"`
-	UID               string           `json:"uid"`
-	DesiredReplicas   int32            `json:"desired_replicas"`
-	ReadyReplicas     int32            `json:"ready_replicas"`
-	UpdatedReplicas   int32            `json:"updated_replicas"`
-	AvailableReplicas int32            `json:"available_replicas"`
-	Containers        []ContainerImage `json:"containers"`
-	Generation        int64            `json:"generation"`
-	ResourceVersion   string           `json:"resource_version"`
+	Namespace           string           `json:"namespace"`
+	Name                string           `json:"name"`
+	UID                 string           `json:"uid"`
+	DesiredReplicas     int32            `json:"desired_replicas"`
+	ReadyReplicas       int32            `json:"ready_replicas"`
+	UpdatedReplicas     int32            `json:"updated_replicas"`
+	AvailableReplicas   int32            `json:"available_replicas"`
+	UnavailableReplicas int32            `json:"unavailable_replicas"`
+	Containers          []ContainerImage `json:"containers"`
+	Generation          int64            `json:"generation"`
+	ObservedGeneration  int64            `json:"observed_generation"`
+	ResourceVersion     string           `json:"resource_version"`
 }
 
 type DeploymentPage struct {
@@ -90,6 +92,12 @@ type UpdateDeploymentImageInput struct {
 	Image     string `json:"image"`
 }
 
+type WaitRolloutInput struct {
+	Namespace  string
+	Name       string
+	Generation int64
+}
+
 type DeploymentImageResult struct {
 	Namespace       string `json:"namespace"`
 	Name            string `json:"name"`
@@ -103,9 +111,10 @@ type DeploymentImageResult struct {
 }
 
 type Runner struct {
-	adapter     DeploymentAdapter
-	timeout     time.Duration
-	environment string
+	adapter      DeploymentAdapter
+	timeout      time.Duration
+	pollInterval time.Duration
+	environment  string
 }
 
 func New(mode, kubeconfigPath, environment string) (*Runner, error) {
@@ -118,7 +127,10 @@ func New(mode, kubeconfigPath, environment string) (*Runner, error) {
 		return nil, fmt.Errorf("%w: invalid kubernetes environment", ErrInvalidArgument)
 	}
 	if mode == "" || mode == "disabled" {
-		return &Runner{timeout: 5 * time.Second, environment: environment}, nil
+		return &Runner{
+			timeout: 5 * time.Second, pollInterval: 500 * time.Millisecond,
+			environment: environment,
+		}, nil
 	}
 
 	var cfg *rest.Config
@@ -155,9 +167,10 @@ func NewWithApps(apps appsv1client.AppsV1Interface, environment string) *Runner 
 		environment = "test"
 	}
 	return &Runner{
-		adapter:     NewClientGoAdapter(apps),
-		timeout:     5 * time.Second,
-		environment: environment,
+		adapter:      NewClientGoAdapter(apps),
+		timeout:      5 * time.Second,
+		pollInterval: 500 * time.Millisecond,
+		environment:  environment,
 	}
 }
 
@@ -262,6 +275,61 @@ func (r *Runner) UpdateDeploymentImage(
 	return result, nil
 }
 
+func (r *Runner) WaitDeploymentRollout(
+	ctx context.Context,
+	input WaitRolloutInput,
+) (DeploymentSummary, error) {
+	input.Namespace = strings.TrimSpace(input.Namespace)
+	input.Name = strings.TrimSpace(input.Name)
+	if problems := validation.IsDNS1123Label(input.Namespace); len(problems) > 0 {
+		return DeploymentSummary{}, fmt.Errorf("%w: invalid namespace", ErrInvalidArgument)
+	}
+	if problems := validation.IsDNS1123Subdomain(input.Name); len(problems) > 0 || input.Generation < 0 {
+		return DeploymentSummary{}, fmt.Errorf("%w: invalid deployment rollout target", ErrInvalidArgument)
+	}
+	if !r.Enabled() {
+		return DeploymentSummary{}, ErrUnavailable
+	}
+
+	interval := r.pollInterval
+	if interval <= 0 {
+		interval = 500 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		requestCtx, cancel := context.WithTimeout(ctx, r.timeout)
+		current, err := r.adapter.GetDeployment(requestCtx, input.Namespace, input.Name)
+		if err != nil {
+			classified := classifyAPIError(requestCtx, "wait deployment rollout", err)
+			cancel()
+			return DeploymentSummary{}, classified
+		}
+		cancel()
+		if rolloutComplete(current, input.Generation) {
+			return summarizeDeployment(current), nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return DeploymentSummary{}, classifyAPIError(ctx, "wait deployment rollout", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func rolloutComplete(deployment *appsv1.Deployment, targetGeneration int64) bool {
+	desired := int32(1)
+	if deployment.Spec.Replicas != nil {
+		desired = *deployment.Spec.Replicas
+	}
+	status := deployment.Status
+	return status.ObservedGeneration >= targetGeneration &&
+		status.UpdatedReplicas == desired &&
+		status.AvailableReplicas == desired &&
+		status.UnavailableReplicas == 0
+}
+
 func validateListInput(input ListDeploymentsInput) error {
 	if problems := validation.IsDNS1123Label(input.Namespace); len(problems) > 0 {
 		return fmt.Errorf("%w: invalid namespace", ErrInvalidArgument)
@@ -312,10 +380,12 @@ func summarizeDeployment(deployment *appsv1.Deployment) DeploymentSummary {
 	return DeploymentSummary{
 		Namespace: deployment.Namespace, Name: deployment.Name, UID: string(deployment.UID),
 		DesiredReplicas: desired, ReadyReplicas: deployment.Status.ReadyReplicas,
-		UpdatedReplicas:   deployment.Status.UpdatedReplicas,
-		AvailableReplicas: deployment.Status.AvailableReplicas,
-		Containers:        containers, Generation: deployment.Generation,
-		ResourceVersion: deployment.ResourceVersion,
+		UpdatedReplicas:     deployment.Status.UpdatedReplicas,
+		AvailableReplicas:   deployment.Status.AvailableReplicas,
+		UnavailableReplicas: deployment.Status.UnavailableReplicas,
+		Containers:          containers, Generation: deployment.Generation,
+		ObservedGeneration: deployment.Status.ObservedGeneration,
+		ResourceVersion:    deployment.ResourceVersion,
 	}
 }
 
