@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,13 +12,15 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
+	"github.com/gin-gonic/gin"
+
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/kube"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 	"gitee.com/nanchu7653072/go--pipeline/internal/telemetry"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 type apiRepository struct {
@@ -83,22 +86,63 @@ func TestViewerCannotReplaceScopes(t *testing.T) {
 	}
 }
 
+func TestListJobsRejectsMalformedPagination(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/jobs?page=abc", nil)
+	request.Header.Set("X-User-ID", "1")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "INVALID_ARGUMENT") {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestSubmitJobRejectsOversizedBody(t *testing.T) {
+	router := testRouter()
+	body := `{"kind":"node.snapshot","node_id":1,"padding":"` + strings.Repeat("x", int(maxSubmitJobBodyBytes)) + `"}`
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/jobs", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-User-ID", "1")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusRequestEntityTooLarge || !strings.Contains(response.Body.String(), "PAYLOAD_TOO_LARGE") {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestRequestIDReplacesOversizedGatewayValue(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	request.Header.Set("X-Request-ID", strings.Repeat("x", 65))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	got := response.Header().Get("X-Request-ID")
+	if got == "" || len(got) > 64 || got == request.Header.Get("X-Request-ID") {
+		t.Fatalf("request id=%q", got)
+	}
+}
+
 func testRouter() http.Handler {
+	kubeRunner, _ := kube.New("disabled", "", "test")
+	return testRouterWithKube(kubeRunner)
+}
+
+func testRouterWithKube(kubeRunner *kube.Runner) http.Handler {
 	repo := &apiRepository{
 		codes: map[uint][]string{
-			1: {"pipeline:read", "pipeline:run", "rbac:grant", "kube:read"},
-			2: {"pipeline:read"},
+			1: {"pipeline:read", "pipeline:run", "rbac:grant", "job:read", "job:submit", "k8s:deployment:list", "k8s:deployment:patch"},
+			2: {"pipeline:read", "job:read", "job:submit", "k8s:deployment:list"},
 		},
 		scopes: map[uint][]string{1: {"*"}, 2: {"test"}},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	rbacService := rbac.NewService(repo)
 	nodeService := node.NewService(&apiNodeRepository{}, rbacService)
-	auditService := audit.NewService(&apiAuditRepository{})
 	jobService := job.NewService(&apiJobRepository{}, &apiNodeRepository{}, rbacService)
 	pipelineService := pipeline.NewService(&apiPipelineRepository{}, &apiNodeRepository{}, rbacService)
-	kubeService, _ := kube.New("disabled", "")
-	return New(rbacService, nodeService, auditService, jobService, kubeService, pipelineService, telemetry.New(), logger).Router()
+	return New(
+		rbacService, nodeService, jobService, kubeRunner, pipelineService, telemetry.New(), logger,
+	).Router()
 }
 
 func TestDisabledKubernetesIntegrationReturns503(t *testing.T) {
@@ -127,6 +171,120 @@ func TestMetricsEndpointDoesNotRequireDevelopmentIdentity(t *testing.T) {
 	if !strings.Contains(response.Body.String(), `go_pipeline_http_requests_total{method="GET",route="/healthz",status_class="2xx"} 1`) {
 		t.Fatalf("health metric missing: %s", response.Body.String())
 	}
+	if strings.Contains(response.Body.String(), `route="/metrics"`) {
+		t.Fatalf("metrics scrape must not count itself: %s", response.Body.String())
+	}
+}
+
+func TestMetricsMiddlewareReadsStatusAfterRecovery(t *testing.T) {
+	metrics := telemetry.New()
+	server := &Server{metrics: metrics}
+	router := gin.New()
+	router.Use(server.metricsMiddleware(), gin.Recovery())
+	router.GET("/panic", func(*gin.Context) { panic("boom") })
+
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/panic", nil))
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+
+	metricsResponse := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(
+		metricsResponse, httptest.NewRequest(http.MethodGet, "/metrics", nil),
+	)
+	if !strings.Contains(
+		metricsResponse.Body.String(),
+		`go_pipeline_http_requests_total{method="GET",route="/panic",status_class="5xx"} 1`,
+	) {
+		t.Fatalf("recovered panic metric missing: %s", metricsResponse.Body.String())
+	}
+}
+
+func TestListDeploymentsRejectsMalformedLimit(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/kube/namespaces/test/deployments?limit=all", nil)
+	request.Header.Set("X-User-ID", "1")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "INVALID_ARGUMENT") {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestViewerCannotPatchDeployment(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(
+		http.MethodPatch,
+		"/api/v1/kube/namespaces/test/deployments/api/image",
+		strings.NewReader(`{"container":"api","image":"example/api:v2"}`),
+	)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-User-ID", "2")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestViewerCannotListDeploymentOutsideEnvironmentScope(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	router := testRouterWithKube(kube.NewWithApps(client.AppsV1(), "prod"))
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/kube/namespaces/test/deployments", nil)
+	request.Header.Set("X-User-ID", "2")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden || len(client.Actions()) != 0 {
+		t.Fatalf("status=%d actions=%#v body=%s", response.Code, client.Actions(), response.Body.String())
+	}
+}
+
+func TestPatchDeploymentRejectsOversizedBody(t *testing.T) {
+	router := testRouter()
+	body := `{"container":"api","image":"` + strings.Repeat("x", int(maxKubeUpdateBodyBytes)) + `"}`
+	request := httptest.NewRequest(
+		http.MethodPatch, "/api/v1/kube/namespaces/test/deployments/api/image", strings.NewReader(body),
+	)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-User-ID", "1")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusRequestEntityTooLarge || !strings.Contains(response.Body.String(), "PAYLOAD_TOO_LARGE") {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestReleaseRunRejectsUnknownJSONField(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/release-runs", strings.NewReader(
+		`{"external_key":"vblog-release:1","environment":"test","namespace":"demo",`+
+			`"deployment":"api","container":"app","image":"registry/api@sha256:`+
+			strings.Repeat("a", 64)+`","unexpected":true}`,
+	))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-User-ID", "1")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "INVALID_ARGUMENT") {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestPatchDeploymentRejectsUnknownFields(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(
+		http.MethodPatch,
+		"/api/v1/kube/namespaces/test/deployments/api/image",
+		strings.NewReader(`{"container":"api","image":"example/api:v2","replicas":9}`),
+	)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-User-ID", "1")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "INVALID_ARGUMENT") {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
 }
 
 type apiJobRepository struct{}
@@ -141,15 +299,8 @@ func (*apiJobRepository) List(context.Context, job.Filter) ([]job.Job, int64, er
 func (*apiJobRepository) ClaimNext(context.Context, time.Time) (job.Job, error) {
 	return job.Job{}, job.ErrNoJob
 }
-func (*apiJobRepository) Finish(context.Context, uint, string, string, string, time.Time) error {
+func (*apiJobRepository) Finish(context.Context, uint, string, json.RawMessage, string, string, time.Time) error {
 	return nil
-}
-
-type apiAuditRepository struct{}
-
-func (*apiAuditRepository) Create(context.Context, *audit.Event) error { return nil }
-func (*apiAuditRepository) List(context.Context, audit.Filter) ([]audit.Event, int64, error) {
-	return []audit.Event{}, 0, nil
 }
 
 type apiNodeRepository struct{}
@@ -179,12 +330,15 @@ func (*apiPipelineRepository) ListDefinitions(context.Context, pipeline.Definiti
 func (*apiPipelineRepository) CreateRun(context.Context, pipeline.Definition, uint, string) (pipeline.Run, error) {
 	return pipeline.Run{}, nil
 }
+func (*apiPipelineRepository) CreateReleaseRun(context.Context, pipeline.ReleaseRunSnapshot) (pipeline.Run, bool, error) {
+	return pipeline.Run{}, true, nil
+}
 func (*apiPipelineRepository) GetRun(context.Context, uint) (pipeline.Run, error) {
 	return pipeline.Run{}, pipeline.ErrNotFound
 }
 func (*apiPipelineRepository) ClaimNextStep(context.Context, time.Time) (pipeline.Run, pipeline.RunStep, error) {
 	return pipeline.Run{}, pipeline.RunStep{}, pipeline.ErrNoStep
 }
-func (*apiPipelineRepository) FinishStep(context.Context, uint, uint, string, string, string, time.Time) error {
+func (*apiPipelineRepository) FinishStep(context.Context, uint, uint, pipeline.StepOutcome, time.Time) error {
 	return nil
 }

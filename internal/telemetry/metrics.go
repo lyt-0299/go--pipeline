@@ -9,7 +9,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	dto "github.com/prometheus/client_model/go"
+
+	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
 )
+
+var _ pipeline.Observer = (*Metrics)(nil)
 
 // Metrics 拥有本进程的独立 Registry。不直接使用全局 DefaultRegisterer，
 // 是为了让每个测试 App 都能创建自己的指标集，不会因重复注册而 panic。
@@ -48,8 +52,10 @@ func New() *Metrics {
 		}, []string{"result"}),
 		pipelineStepDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: "go_pipeline", Subsystem: "pipeline", Name: "step_duration_seconds",
-			Help:    "Pipeline step execution duration grouped by stable kind and result.",
-			Buckets: prometheus.ExponentialBuckets(0.01, 2, 11),
+			Help: "Pipeline step execution duration grouped by stable kind and result.",
+			// Worker 的单步预算是 2 分钟；最后一个普通桶必须覆盖这一量级，
+			// 否则慢步骤几乎都会只落入 +Inf，无法估算高分位延迟。
+			Buckets: prometheus.ExponentialBuckets(0.01, 2, 15),
 		}, []string{"kind", "result"}),
 	}
 	registry.MustRegister(
