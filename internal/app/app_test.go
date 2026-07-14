@@ -48,8 +48,8 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 			t.Fatalf("create status=%d body=%s", response.Code, response.Body.String())
 		}
 	}
-	createNode(`{"name":"test-node-01","address":"10.0.0.1:9000","environment":"test"}`)
-	createNode(`{"name":"prod-node-01","address":"10.0.0.2:9000","environment":"prod"}`)
+	createNode(`{"cmdb_asset_id":101,"name":"test-node-01","address":"10.0.0.1:9000","environment":"test"}`)
+	createNode(`{"cmdb_asset_id":202,"name":"prod-node-01","address":"10.0.0.2:9000","environment":"prod"}`)
 
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
 	request.Header.Set("X-User-ID", "2")
