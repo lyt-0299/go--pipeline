@@ -2,26 +2,28 @@ package health
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
-	"time"
-
-	"gorm.io/gorm"
 )
 
-type Checker struct{ db *gorm.DB }
+type Checker struct {
+	db     *sql.DB
+	verify func(context.Context) error
+}
 
-func New(db *gorm.DB) *Checker { return &Checker{db: db} }
+func New(db *sql.DB, verify func(context.Context) error) *Checker {
+	return &Checker{db: db, verify: verify}
+}
 
-func (c *Checker) Ready(ctx context.Context) error {
-	// readiness 必须有短超时，否则数据库卡住时，健康检查本身也会堆积。
-	checkCtx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	sqlDB, err := c.db.DB()
-	if err != nil {
-		return fmt.Errorf("get database pool: %w", err)
+func (c *Checker) Check(ctx context.Context) error {
+	if c == nil || c.db == nil || c.verify == nil {
+		return fmt.Errorf("readiness checker is not configured")
 	}
-	if err := sqlDB.PingContext(checkCtx); err != nil {
-		return fmt.Errorf("database ping: %w", err)
+	if err := c.db.PingContext(ctx); err != nil {
+		return fmt.Errorf("ping database: %w", err)
+	}
+	if err := c.verify(ctx); err != nil {
+		return fmt.Errorf("verify migrations: %w", err)
 	}
 	return nil
 }

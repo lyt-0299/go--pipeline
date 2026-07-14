@@ -2,12 +2,13 @@ package migrate
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
 
 	"gorm.io/gorm"
 
-	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
+	"gitee.com/nanchu7653072/go--pipeline/internal/event"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
@@ -19,6 +20,8 @@ type Applied struct {
 	AppliedAt time.Time `gorm:"not null"`
 }
 
+func (Applied) TableName() string { return "schema_migrations" }
+
 type migration struct {
 	version string
 	up      func(*gorm.DB) error
@@ -26,23 +29,38 @@ type migration struct {
 
 var migrations = []migration{
 	{version: "001_rbac", up: func(tx *gorm.DB) error {
-		return tx.AutoMigrate(&rbac.Role{}, &rbac.Permission{}, &rbac.UserRole{}, &rbac.RolePermission{}, &rbac.RoleScope{})
+		if err := tx.AutoMigrate(&rbac.Role{}, &rbac.Permission{}, &rbac.UserRole{}, &rbac.RolePermission{}, &rbac.RoleScope{}); err != nil {
+			return err
+		}
+		return rbac.NewGormRepository(tx).Seed(tx.Statement.Context)
 	}},
-	{version: "002_nodes_audit_jobs", up: func(tx *gorm.DB) error {
-		return tx.AutoMigrate(&node.Node{}, &audit.Event{}, &job.Job{})
+	{version: "002_nodes_outbox_jobs", up: func(tx *gorm.DB) error {
+		return tx.AutoMigrate(&node.Node{}, &event.Outbox{}, &job.Job{})
 	}},
 	{version: "003_pipelines", up: func(tx *gorm.DB) error {
 		return tx.AutoMigrate(&pipeline.Definition{}, &pipeline.Step{}, &pipeline.Run{}, &pipeline.RunStep{})
 	}},
 }
 
-// Run 按固定顺序执行尚未记录的迁移。迁移内容和 Applied 记录
-// 位于同一事务，避免改表成功但版本没记下，下次启动又重复执行。
+func ExpectedVersions() []string {
+	versions := make([]string, 0, len(migrations))
+	for _, item := range migrations {
+		versions = append(versions, item.version)
+	}
+	return versions
+}
+
+// Run applies each missing version in order. The migration body and its
+// history row use the same SQLite transaction.
 func Run(ctx context.Context, db *gorm.DB) error {
+	return run(ctx, db, migrations)
+}
+
+func run(ctx context.Context, db *gorm.DB, items []migration) error {
 	if err := db.WithContext(ctx).AutoMigrate(&Applied{}); err != nil {
 		return fmt.Errorf("create migration history: %w", err)
 	}
-	for _, item := range migrations {
+	for _, item := range items {
 		if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var count int64
 			if err := tx.Model(&Applied{}).Where("version = ?", item.version).Count(&count).Error; err != nil {
@@ -57,6 +75,35 @@ func Run(ctx context.Context, db *gorm.DB) error {
 			return tx.Create(&Applied{Version: item.version, AppliedAt: time.Now().UTC()}).Error
 		}); err != nil {
 			return fmt.Errorf("apply migration %s: %w", item.version, err)
+		}
+	}
+	return nil
+}
+
+func Verify(ctx context.Context, db *gorm.DB) error {
+	sqlDB, err := db.DB()
+	if err != nil {
+		return fmt.Errorf("get migration database handle: %w", err)
+	}
+	return VerifySQL(ctx, sqlDB)
+}
+
+func VerifySQL(ctx context.Context, db *sql.DB) error {
+	var table string
+	if err := db.QueryRowContext(ctx,
+		"SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+	).Scan(&table); err != nil {
+		return fmt.Errorf("migration history is unavailable: %w", err)
+	}
+	for _, version := range ExpectedVersions() {
+		var count int
+		if err := db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM schema_migrations WHERE version = ?", version,
+		).Scan(&count); err != nil {
+			return fmt.Errorf("read migration %s: %w", version, err)
+		}
+		if count != 1 {
+			return fmt.Errorf("required migration %s is not applied", version)
 		}
 	}
 	return nil

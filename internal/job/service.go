@@ -15,6 +15,8 @@ var (
 	ErrForbidden       = errors.New("job access forbidden")
 )
 
+const maxListPage = 1_000_000
+
 type Authorizer interface {
 	Decide(context.Context, uint, string, string) (rbac.Decision, error)
 }
@@ -44,9 +46,6 @@ func (s *Service) Submit(ctx context.Context, userID uint, requestID string, inp
 		return Job{}, fmt.Errorf("%w: supported kind is %s and node_id is required", ErrInvalidArgument, KindNodeSnapshot)
 	}
 	target, err := s.nodes.Get(ctx, input.NodeID)
-	if errors.Is(err, node.ErrNotFound) {
-		return Job{}, ErrNotFound
-	}
 	if err != nil {
 		return Job{}, err
 	}
@@ -55,14 +54,16 @@ func (s *Service) Submit(ctx context.Context, userID uint, requestID string, inp
 		return Job{}, err
 	}
 	if !decision.Allowed || !scopeAllows(decision.Scope, target.Environment) {
-		return Job{}, ErrForbidden
+		// 范围外目标与不存在使用同一外部语义，避免按节点 ID 枚举资源。
+		return Job{}, node.ErrNotFound
+	}
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" || len(requestID) > 64 {
+		return Job{}, fmt.Errorf("%w: request id must contain 1-64 bytes", ErrInvalidArgument)
 	}
 	item := Job{
 		Kind: input.Kind, NodeID: target.ID, Environment: target.Environment,
-		Status: StatusQueued, CreatedBy: userID, RequestID: strings.TrimSpace(requestID),
-	}
-	if item.RequestID == "" {
-		return Job{}, fmt.Errorf("%w: request id is required", ErrInvalidArgument)
+		Status: StatusQueued, CreatedBy: userID, RequestID: requestID,
 	}
 	if err := s.repo.Create(ctx, &item); err != nil {
 		return Job{}, err
@@ -105,6 +106,9 @@ func (s *Service) List(ctx context.Context, userID uint, status string, page, si
 	if filter.Page < 1 {
 		filter.Page = 1
 	}
+	if filter.Page > maxListPage {
+		return Page{}, fmt.Errorf("%w: page is too large", ErrInvalidArgument)
+	}
 	if filter.Size < 1 {
 		filter.Size = 20
 	}
@@ -119,12 +123,8 @@ func (s *Service) List(ctx context.Context, userID uint, status string, page, si
 }
 
 func validStatus(status string) bool {
-	switch status {
-	case StatusQueued, StatusRunning, StatusSucceeded, StatusFailed, StatusCanceled:
-		return true
-	default:
-		return false
-	}
+	_, ok := validStatuses[status]
+	return ok
 }
 
 func scopeAllows(scope []string, environment string) bool {

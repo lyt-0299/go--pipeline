@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -15,14 +17,18 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/diagnostics"
 )
 
+type namedServer struct {
+	name   string
+	server *http.Server
+}
+
 type serverResult struct {
 	name string
 	err  error
 }
 
 func main() {
-	// 配置先于任何外部依赖加载。这样地址或日志级别写错时，程序会“快速失败”，
-	// 而不是已经连接数据库、启动部分 goroutine 后才留下一个半启动进程。
+	// 配置先于外部依赖加载，错误地址或不成对的 pprof 配置不会留下半启动进程。
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("load configuration", "error", err)
@@ -30,14 +36,27 @@ func main() {
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel()}))
 
+	var diagnosticsServer *http.Server
+	if cfg.PprofEnabled() {
+		diagnosticsServer, err = diagnostics.NewServer(cfg.PprofAddr, cfg.PprofToken)
+		if err != nil {
+			logger.Error("initialize diagnostics server", "error", err)
+			os.Exit(1)
+		}
+	}
+
 	application, err := app.New(cfg, logger)
 	if err != nil {
 		logger.Error("initialize application", "error", err)
 		os.Exit(1)
 	}
-	defer application.Close()
+	defer func() {
+		if err := application.Close(); err != nil {
+			logger.Error("close application", "error", err)
+		}
+	}()
 
-	server := &http.Server{
+	publicServer := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           application.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -45,53 +64,77 @@ func main() {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-
-	// pprof 只在显式配置时启动独立服务器，不挂在业务 Router 上。
-	// 这样给业务端口配置公网 Ingress 时，不会顺手暴露运行时剖析数据。
-	var diagnosticServer *http.Server
-	if cfg.PprofAddr != "" {
-		diagnosticServer = diagnostics.NewServer(cfg.PprofAddr)
+	servers := []namedServer{{name: "public", server: publicServer}}
+	if diagnosticsServer != nil {
+		servers = append(servers, namedServer{name: "diagnostics", server: diagnosticsServer})
 	}
 
-	// 最多两个服务器各上报一次停止结果，因此 channel 容量为 2。
-	// 主 goroutine 退出时，服务器 goroutine 也不会因无人接收而泄漏。
-	resultCh := make(chan serverResult, 2)
-	go func() {
-		logger.Info("pipeline server started", "addr", cfg.Addr, "db", cfg.DBDSN)
-		resultCh <- serverResult{name: "public", err: server.ListenAndServe()}
-	}()
-	if diagnosticServer != nil {
-		go func() {
-			logger.Info("diagnostics server started", "addr", cfg.PprofAddr)
-			resultCh <- serverResult{name: "diagnostics", err: diagnosticServer.ListenAndServe()}
-		}()
-	}
-
+	resultCh := startServers(logger, servers)
 	signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	// 主 goroutine 同时等待“操作系统要求退出”和“HTTP 服务意外失败”。
-	// 只监听信号会漏掉端口占用等启动错误，只等 HTTP 又无法处理正常停机。
 	select {
 	case <-signalCtx.Done():
-		logger.Info("shutdown signal received")
+		logger.Info("shutdown signal received", "reason", signalCtx.Err())
 	case result := <-resultCh:
 		if result.err != nil && !errors.Is(result.err, http.ErrServerClosed) {
-			// 端口被占用时不直接 return：另一个服务器可能已经启动。
-			// 统一进入 Shutdown，避免留下一个“只启动一半”的进程。
+			// 任一端口失败都统一关闭其余端口，避免只剩 pprof 或只剩业务服务。
 			logger.Error("server stopped unexpectedly", "server", result.name, "error", result.err)
 		}
 	}
 
-	// Shutdown 会先停止接受新连接，再等待进行中的请求结束。这里重新创建 Background
-	// Context，是因为 signalCtx 收到信号后已经 canceled，不能拿它执行优雅退出。
+	// 两个 Server 共享同一总预算并发关闭，不让第一个耗尽全部 10 秒。
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := server.Shutdown(shutdownCtx); err != nil {
+	if err := shutdownServers(shutdownCtx, servers); err != nil {
 		logger.Error("graceful shutdown failed", "error", err)
 	}
-	if diagnosticServer != nil {
-		if err := diagnosticServer.Shutdown(shutdownCtx); err != nil {
-			logger.Error("diagnostics shutdown failed", "error", err)
+}
+
+func startServers(logger *slog.Logger, servers []namedServer) <-chan serverResult {
+	// 每个 Server 最多上报一次；等容量缓冲保证主流程收口时发送方不会泄漏。
+	results := make(chan serverResult, len(servers))
+	for _, item := range servers {
+		go func() {
+			logger.Info("http server started", "server", item.name, "addr", item.server.Addr)
+			results <- serverResult{name: item.name, err: item.server.ListenAndServe()}
+		}()
+	}
+	return results
+}
+
+func shutdownServers(ctx context.Context, servers []namedServer) error {
+	errorsByServer := make(chan error, len(servers))
+	var wg sync.WaitGroup
+	for _, item := range servers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := item.server.Shutdown(ctx)
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			}
+			if err != nil {
+				// Shutdown 超时意味着仍有活动请求；在应用关闭数据库前强制释放连接。
+				closeErr := item.server.Close()
+				if errors.Is(closeErr, http.ErrServerClosed) {
+					closeErr = nil
+				}
+				err = errors.Join(err, closeErr)
+			}
+			if err != nil {
+				err = fmt.Errorf("shutdown %s server: %w", item.name, err)
+			}
+			errorsByServer <- err
+		}()
+	}
+	wg.Wait()
+	close(errorsByServer)
+
+	var joined []error
+	for err := range errorsByServer {
+		if err != nil {
+			joined = append(joined, err)
 		}
 	}
+	return errors.Join(joined...)
 }

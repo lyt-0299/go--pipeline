@@ -1,32 +1,36 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26-alpine AS build
+FROM golang:1.26-alpine AS builder
+
+RUN apk add --no-cache build-base
 WORKDIR /src
-RUN apk add --no-cache build-base git
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
+
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_TIME=unknown
 RUN CGO_ENABLED=1 go build -trimpath \
-    -ldflags "-s -w -X gitee.com/nanchu7653072/go--pipeline/internal/buildinfo.Version=${VERSION} -X gitee.com/nanchu7653072/go--pipeline/internal/buildinfo.Commit=${COMMIT} -X gitee.com/nanchu7653072/go--pipeline/internal/buildinfo.BuildTime=${BUILD_TIME}" \
-    -o /out/pipeline-server ./cmd/server && \
-    CGO_ENABLED=1 go build -trimpath -o /out/pipeline-doctor ./cmd/doctor && \
-    CGO_ENABLED=1 go build -trimpath \
-    -ldflags "-s -w -X gitee.com/nanchu7653072/go--pipeline/internal/buildinfo.Version=${VERSION} -X gitee.com/nanchu7653072/go--pipeline/internal/buildinfo.Commit=${COMMIT} -X gitee.com/nanchu7653072/go--pipeline/internal/buildinfo.BuildTime=${BUILD_TIME}" \
-    -o /out/pipeline-agent ./cmd/agent
+  -ldflags="-s -w \
+  -X gitee.com/nanchu7653072/go--pipeline/internal/buildinfo.Version=${VERSION} \
+  -X gitee.com/nanchu7653072/go--pipeline/internal/buildinfo.Commit=${COMMIT} \
+  -X gitee.com/nanchu7653072/go--pipeline/internal/buildinfo.BuildTime=${BUILD_TIME}" \
+  -o /out/go-pipeline ./cmd/server \
+  && CGO_ENABLED=1 go build -trimpath -o /out/go-pipeline-doctor ./cmd/doctor \
+  && CGO_ENABLED=1 go build -trimpath -o /out/go-pipeline-migrate ./cmd/migrate
 
-FROM alpine:3.23
-RUN apk add --no-cache ca-certificates tzdata && \
-    addgroup -S -g 10001 pipeline && \
-    adduser -S -D -H -u 10001 -G pipeline pipeline && \
-    mkdir -p /app/data && chown -R pipeline:pipeline /app
+FROM alpine:3.22
+RUN apk add --no-cache ca-certificates tzdata \
+  && addgroup -S pipeline && adduser -S -G pipeline pipeline \
+  && mkdir -p /app/data && chown -R pipeline:pipeline /app
 WORKDIR /app
-COPY --from=build /out/pipeline-server /usr/local/bin/pipeline-server
-COPY --from=build /out/pipeline-doctor /usr/local/bin/pipeline-doctor
-COPY --from=build /out/pipeline-agent /usr/local/bin/pipeline-agent
-USER 10001:10001
+COPY --from=builder /out/go-pipeline /usr/local/bin/go-pipeline
+COPY --from=builder /out/go-pipeline-doctor /usr/local/bin/go-pipeline-doctor
+COPY --from=builder /out/go-pipeline-migrate /usr/local/bin/go-pipeline-migrate
+
+USER pipeline
 EXPOSE 8090
-ENV PIPELINE_ADDR=:8090 PIPELINE_DB_DSN=/app/data/pipeline.db PIPELINE_LOG_LEVEL=info
 VOLUME ["/app/data"]
-ENTRYPOINT ["/usr/local/bin/pipeline-server"]
+HEALTHCHECK --interval=15s --timeout=3s --retries=3 \
+  CMD wget -q -O - http://127.0.0.1:8090/readyz || exit 1
+ENTRYPOINT ["/usr/local/bin/go-pipeline"]
