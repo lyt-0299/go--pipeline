@@ -166,6 +166,11 @@ func TestStartReleaseRunIsIdempotentAndFreezesParameters(t *testing.T) {
 		!strings.Contains(first.Steps[0].Parameters, `"image":"registry.example/vblog@sha256:`) {
 		t.Fatalf("step parameters were not frozen: %q", first.Steps[0].Parameters)
 	}
+	changed := input
+	changed.Image = "registry.example/vblog@sha256:" + strings.Repeat("b", 64)
+	if _, _, err := service.StartReleaseRun(context.Background(), 7, "request-c", changed); !errors.Is(err, ErrConflict) {
+		t.Fatalf("same key with a different snapshot error = %v, want ErrConflict", err)
+	}
 }
 
 func TestWorkerFailureCancelsRemainingSteps(t *testing.T) {

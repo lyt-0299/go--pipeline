@@ -114,6 +114,9 @@ func (r *GormRepository) CreateReleaseRun(
 	snapshot ReleaseRunSnapshot,
 ) (Run, bool, error) {
 	if existing, err := findRunByExternalKey(r.db.WithContext(ctx), snapshot.ExternalKey); err == nil {
+		if !sameReleaseSnapshot(existing, snapshot) {
+			return Run{}, false, fmt.Errorf("%w: external key belongs to a different release snapshot", ErrConflict)
+		}
 		return existing, false, nil
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return Run{}, false, fmt.Errorf("find release run: %w", err)
@@ -124,6 +127,9 @@ func (r *GormRepository) CreateReleaseRun(
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 事务内再查一次，缩小并发请求同时通过外层快查的窗口。
 		if existing, err := findRunByExternalKey(tx, snapshot.ExternalKey); err == nil {
+			if !sameReleaseSnapshot(existing, snapshot) {
+				return fmt.Errorf("%w: external key belongs to a different release snapshot", ErrConflict)
+			}
 			item = existing
 			return nil
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -163,12 +169,25 @@ func (r *GormRepository) CreateReleaseRun(
 		if findErr != nil {
 			return Run{}, false, fmt.Errorf("load concurrent release run: %w", findErr)
 		}
+		if !sameReleaseSnapshot(existing, snapshot) {
+			return Run{}, false, fmt.Errorf("%w: external key belongs to a different release snapshot", ErrConflict)
+		}
 		return existing, false, nil
 	}
 	if err != nil {
 		return Run{}, false, fmt.Errorf("create release run: %w", err)
 	}
 	return item, created, nil
+}
+
+func sameReleaseSnapshot(item Run, snapshot ReleaseRunSnapshot) bool {
+	if item.ExternalKey == nil || *item.ExternalKey != snapshot.ExternalKey ||
+		item.Environment != snapshot.Environment || len(item.Steps) != 1 {
+		return false
+	}
+	step := item.Steps[0]
+	return step.Position == 1 && step.Kind == snapshot.Step.Kind &&
+		step.NodeID == snapshot.Step.NodeID && step.Parameters == snapshot.Step.Parameters
 }
 
 func createRunWithSteps(tx *gorm.DB, item *Run, steps []Step) error {
