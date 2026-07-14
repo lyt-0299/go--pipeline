@@ -34,8 +34,6 @@ func (s *Server) createNode(c *gin.Context) {
 		s.writeError(c, err)
 		return
 	}
-	// 创建路由的 URL 中还没有新 ID，显式交给外层审计中间件，避免审计事实缺少资源定位。
-	c.Set(auditResourceIDKey, strconv.FormatUint(uint64(item.ID), 10))
 	c.JSON(http.StatusCreated, gin.H{"data": item})
 }
 

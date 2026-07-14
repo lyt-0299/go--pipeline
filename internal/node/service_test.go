@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -78,7 +79,7 @@ func TestCreateRejectsEnvironmentOutsideScope(t *testing.T) {
 		"node:write": {Allowed: true, Scope: []string{"test"}},
 	}})
 	_, err := service.Create(context.Background(), 2, CreateInput{
-		Name: "prod-node-01", Address: "10.0.0.8:9000", Environment: "prod", Capacity: 2,
+		CMDBAssetID: 101, Name: "prod-node-01", Address: "10.0.0.8:9000", Environment: "prod", Capacity: 2,
 	})
 	if err != ErrForbidden {
 		t.Fatalf("expected forbidden, got %v", err)
@@ -92,14 +93,26 @@ func TestCreateNormalizesAndCopiesInput(t *testing.T) {
 		"node:write": {Allowed: true, Scope: []string{"*"}},
 	}})
 	item, err := service.Create(context.Background(), 1, CreateInput{
-		Name: " Test-Node-01 ", Address: "127.0.0.1:9000", Environment: " TEST ", Labels: labels,
+		CMDBAssetID: 101, Name: " Test-Node-01 ", Address: "127.0.0.1:9000", Environment: " TEST ", Labels: labels,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	labels["region"] = "mutated"
-	if item.Name != "test-node-01" || item.Environment != "test" || item.Labels["region"] != "cn-east" {
+	if item.CMDBAssetID != 101 || item.Name != "test-node-01" || item.Environment != "test" || item.Labels["region"] != "cn-east" {
 		t.Fatalf("item=%#v", item)
+	}
+}
+
+func TestCreateRejectsMissingCMDBAssetID(t *testing.T) {
+	service := NewService(&fakeRepository{}, fakeAuthorizer{decisions: map[string]rbac.Decision{
+		"node:write": {Allowed: true, Scope: []string{"*"}},
+	}})
+	_, err := service.Create(context.Background(), 1, CreateInput{
+		Name: "test-node-01", Address: "127.0.0.1:9000", Environment: "test",
+	})
+	if !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("expected invalid argument, got %v", err)
 	}
 }
 

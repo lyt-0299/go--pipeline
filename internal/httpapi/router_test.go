@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
@@ -80,20 +80,55 @@ func TestViewerCannotReplaceScopes(t *testing.T) {
 	}
 }
 
+func TestListJobsRejectsMalformedPagination(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/jobs?page=abc", nil)
+	request.Header.Set("X-User-ID", "1")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "INVALID_ARGUMENT") {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestSubmitJobRejectsOversizedBody(t *testing.T) {
+	router := testRouter()
+	body := `{"kind":"node.snapshot","node_id":1,"padding":"` + strings.Repeat("x", int(maxSubmitJobBodyBytes)) + `"}`
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/jobs", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-User-ID", "1")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusRequestEntityTooLarge || !strings.Contains(response.Body.String(), "PAYLOAD_TOO_LARGE") {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestRequestIDReplacesOversizedGatewayValue(t *testing.T) {
+	router := testRouter()
+	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	request.Header.Set("X-Request-ID", strings.Repeat("x", 65))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	got := response.Header().Get("X-Request-ID")
+	if got == "" || len(got) > 64 || got == request.Header.Get("X-Request-ID") {
+		t.Fatalf("request id=%q", got)
+	}
+}
+
 func testRouter() http.Handler {
 	repo := &apiRepository{
 		codes: map[uint][]string{
-			1: {"pipeline:read", "pipeline:run", "rbac:grant"},
-			2: {"pipeline:read"},
+			1: {"pipeline:read", "pipeline:run", "rbac:grant", "job:read", "job:submit"},
+			2: {"pipeline:read", "job:read", "job:submit"},
 		},
 		scopes: map[uint][]string{1: {"*"}, 2: {"test"}},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	rbacService := rbac.NewService(repo)
 	nodeService := node.NewService(&apiNodeRepository{}, rbacService)
-	auditService := audit.NewService(&apiAuditRepository{})
 	jobService := job.NewService(&apiJobRepository{}, &apiNodeRepository{}, rbacService)
-	return New(rbacService, nodeService, auditService, jobService, logger).Router()
+	return New(rbacService, nodeService, jobService, logger).Router()
 }
 
 type apiJobRepository struct{}
@@ -108,15 +143,8 @@ func (*apiJobRepository) List(context.Context, job.Filter) ([]job.Job, int64, er
 func (*apiJobRepository) ClaimNext(context.Context, time.Time) (job.Job, error) {
 	return job.Job{}, job.ErrNoJob
 }
-func (*apiJobRepository) Finish(context.Context, uint, string, string, string, time.Time) error {
+func (*apiJobRepository) Finish(context.Context, uint, string, json.RawMessage, string, string, time.Time) error {
 	return nil
-}
-
-type apiAuditRepository struct{}
-
-func (*apiAuditRepository) Create(context.Context, *audit.Event) error { return nil }
-func (*apiAuditRepository) List(context.Context, audit.Filter) ([]audit.Event, int64, error) {
-	return []audit.Event{}, 0, nil
 }
 
 type apiNodeRepository struct{}

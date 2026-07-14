@@ -15,8 +15,8 @@ import (
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 
-	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
 	"gitee.com/nanchu7653072/go--pipeline/internal/config"
+	"gitee.com/nanchu7653072/go--pipeline/internal/event"
 	"gitee.com/nanchu7653072/go--pipeline/internal/httpapi"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
@@ -64,7 +64,7 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 		&rbac.RolePermission{},
 		&rbac.RoleScope{},
 		&node.Node{},
-		&audit.Event{},
+		&event.Outbox{},
 		&job.Job{},
 	); err != nil {
 		return nil, fmt.Errorf("migrate database: %w", err)
@@ -77,17 +77,21 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 		return nil, fmt.Errorf("seed rbac data: %w", err)
 	}
 	service := rbac.NewService(repository)
-	nodeRepository := node.NewGormRepository(db)
+	nodeRepository := event.NewNodeRepository(db)
 	nodeService := node.NewService(nodeRepository, service)
-	auditRepository := audit.NewGormRepository(db)
-	auditService := audit.NewService(auditRepository)
 	jobRepository := job.NewGormRepository(db)
 	jobService := job.NewService(jobRepository, nodeRepository, service)
 	worker := job.NewWorker(jobRepository, job.NewNodeSnapshotExecutor(nodeRepository), logger)
-	worker.Start(context.Background())
+	if err := worker.Start(context.Background()); err != nil {
+		sqlDB, _ := db.DB()
+		if sqlDB != nil {
+			_ = sqlDB.Close()
+		}
+		return nil, fmt.Errorf("start job worker: %w", err)
+	}
 	return &App{
 		db: db, worker: worker,
-		handler: httpapi.New(service, nodeService, auditService, jobService, logger).Router(),
+		handler: httpapi.New(service, nodeService, jobService, logger).Router(),
 	}, nil
 }
 
