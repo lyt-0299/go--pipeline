@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -15,6 +16,20 @@ import (
 type Executor interface {
 	Execute(context.Context, Job) (any, error)
 }
+
+var ErrWorkerClosed = errors.New("job worker is closed")
+
+const (
+	defaultPollInterval   = 100 * time.Millisecond
+	defaultExecuteTimeout = 5 * time.Second
+	defaultFinishTimeout  = 2 * time.Second
+
+	ErrorCodeExecutionFailed   = "EXECUTION_FAILED"
+	ErrorCodeExecutionTimeout  = "EXECUTION_TIMEOUT"
+	ErrorCodeExecutionCanceled = "EXECUTION_CANCELED"
+	ErrorCodeExecutorPanic     = "EXECUTOR_PANIC"
+	ErrorCodeResultEncoding    = "RESULT_ENCODING_FAILED"
+)
 
 type NodeSnapshotExecutor struct{ nodes NodeReader }
 
@@ -36,41 +51,66 @@ func (e *NodeSnapshotExecutor) Execute(ctx context.Context, item Job) (any, erro
 }
 
 type Worker struct {
-	repo     Repository
-	executor Executor
-	log      *slog.Logger
-	poll     time.Duration
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
-	start    sync.Once
-	stop     sync.Once
+	repo           Repository
+	executor       Executor
+	log            *slog.Logger
+	pollInterval   time.Duration
+	executeTimeout time.Duration
+	finishTimeout  time.Duration
+
+	mu      sync.Mutex
+	started bool
+	closed  bool
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
 }
 
 func NewWorker(repo Repository, executor Executor, logger *slog.Logger) *Worker {
-	return &Worker{repo: repo, executor: executor, log: logger, poll: 100 * time.Millisecond}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Worker{
+		repo: repo, executor: executor, log: logger,
+		pollInterval:   defaultPollInterval,
+		executeTimeout: defaultExecuteTimeout,
+		finishTimeout:  defaultFinishTimeout,
+	}
 }
 
-func (w *Worker) Start(parent context.Context) {
-	w.start.Do(func() {
-		ctx, cancel := context.WithCancel(parent)
-		w.cancel = cancel
-		w.wg.Add(1)
-		go w.loop(ctx)
-	})
+func (w *Worker) Start(parent context.Context) error {
+	if parent == nil {
+		return fmt.Errorf("start job worker: parent context is nil")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return ErrWorkerClosed
+	}
+	if w.started {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(parent)
+	w.cancel = cancel
+	w.started = true
+	w.wg.Add(1)
+	go w.loop(ctx)
+	return nil
 }
 
 func (w *Worker) Close() {
-	w.stop.Do(func() {
-		if w.cancel != nil {
-			w.cancel()
-		}
-		w.wg.Wait()
-	})
+	w.mu.Lock()
+	w.closed = true
+	cancel := w.cancel
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	w.wg.Wait()
 }
 
 func (w *Worker) loop(ctx context.Context) {
 	defer w.wg.Done()
-	ticker := time.NewTicker(w.poll)
+	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
 	for {
 		if err := w.runOne(ctx); err != nil && !errors.Is(err, ErrNoJob) && !errors.Is(err, context.Canceled) {
@@ -89,28 +129,64 @@ func (w *Worker) runOne(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	result, executeErr := w.executor.Execute(ctx, item)
+	executeCtx, cancelExecute := context.WithTimeout(ctx, w.executeTimeout)
+	result, executeErr := executeSafely(executeCtx, w.executor, item)
+	cancelExecute()
+	var panicErr *executorPanicError
+	if errors.As(executeErr, &panicErr) {
+		w.log.Error("job executor panicked", "job_id", item.ID, "kind", item.Kind,
+			"request_id", item.RequestID, "panic", panicErr.value, "stack", string(panicErr.stack))
+	} else if executeErr != nil {
+		w.log.Error("job execution failed", "job_id", item.ID, "kind", item.Kind,
+			"request_id", item.RequestID, "error", executeErr)
+	}
 	finishedAt := time.Now().UTC()
 	// Worker 已认领任务，即使应用开始关闭，也要用短独立 Context 尽力写回终态，
 	// 否则任务会永久停在 running。生产还需要租约回收陈旧 running 任务。
-	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.finishTimeout)
 	defer cancel()
 	if executeErr != nil {
-		return w.repo.Finish(finishCtx, item.ID, StatusFailed, "", limitError(executeErr), finishedAt)
+		code, message := publicExecutionFailure(executeErr)
+		return w.repo.Finish(finishCtx, item.ID, StatusFailed, nil, code, message, finishedAt)
 	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
-		return w.repo.Finish(finishCtx, item.ID, StatusFailed, "", limitError(err), finishedAt)
+		w.log.Error("encode job result failed", "job_id", item.ID, "kind", item.Kind,
+			"request_id", item.RequestID, "error", err)
+		return w.repo.Finish(finishCtx, item.ID, StatusFailed, nil,
+			ErrorCodeResultEncoding, "job result could not be encoded", finishedAt)
 	}
-	return w.repo.Finish(finishCtx, item.ID, StatusSucceeded, string(encoded), "", finishedAt)
+	return w.repo.Finish(finishCtx, item.ID, StatusSucceeded, json.RawMessage(encoded), "", "", finishedAt)
 }
 
-func limitError(err error) string {
-	text := err.Error()
-	if len(text) > 2000 {
-		return text[:2000]
+type executorPanicError struct {
+	value any
+	stack []byte
+}
+
+func (e *executorPanicError) Error() string { return fmt.Sprintf("executor panic: %v", e.value) }
+
+func executeSafely(ctx context.Context, executor Executor, item Job) (result any, err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			err = &executorPanicError{value: value, stack: debug.Stack()}
+		}
+	}()
+	return executor.Execute(ctx, item)
+}
+
+func publicExecutionFailure(err error) (code, message string) {
+	var panicErr *executorPanicError
+	switch {
+	case errors.As(err, &panicErr):
+		return ErrorCodeExecutorPanic, "job executor failed unexpectedly"
+	case errors.Is(err, context.DeadlineExceeded):
+		return ErrorCodeExecutionTimeout, "job execution timed out"
+	case errors.Is(err, context.Canceled):
+		return ErrorCodeExecutionCanceled, "job execution was canceled"
+	default:
+		return ErrorCodeExecutionFailed, "job execution failed"
 	}
-	return text
 }
 
 var _ NodeReader = (*node.GormRepository)(nil)

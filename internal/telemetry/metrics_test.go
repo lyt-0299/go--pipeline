@@ -58,3 +58,28 @@ func TestUnknownRouteDoesNotUseRawURLAsLabel(t *testing.T) {
 	}
 	t.Fatal("http request metric not found")
 }
+
+func TestPipelineDurationBucketsCoverWorkerTimeout(t *testing.T) {
+	metrics := New()
+	metrics.StepFinished("node.snapshot", "succeeded", 2*time.Minute)
+	families, err := metrics.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != "go_pipeline_pipeline_step_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.Metric {
+			buckets := metric.GetHistogram().GetBucket()
+			if len(buckets) == 0 {
+				t.Fatal("histogram has no finite buckets")
+			}
+			if upper := buckets[len(buckets)-1].GetUpperBound(); upper < (2 * time.Minute).Seconds() {
+				t.Fatalf("largest finite bucket=%v, want >=120 seconds", upper)
+			}
+			return
+		}
+	}
+	t.Fatal("pipeline step duration metric not found")
+}

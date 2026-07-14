@@ -1,4 +1,4 @@
-.PHONY: run test test-race vet fmt check bench fuzz
+.PHONY: run test test-race vet fmt fmt-check fuzz bench check quality
 
 run:
 	go run ./cmd/server
@@ -6,23 +6,25 @@ run:
 test:
 	go test ./...
 
-fmt:
-	gofmt -w $$(find . -name '*.go' -not -path './vendor/*')
-
-check:
-	$(MAKE) vet
-	$(MAKE) test-race
+test-race:
+	go test -race ./...
 
 vet:
 	go vet ./...
 
-test-race:
-	go test -race ./...
+fmt:
+	gofmt -w $$(find . -name '*.go' -not -path './vendor/*')
 
-# benchmark 默认不跟普通 go test 一起跑，否则 CI 耗时和结果波动会更大。
-bench:
-	go test -run '^$$' -bench . -benchmem ./internal/rbac
+fmt-check:
+	@files="$$(gofmt -l $$(find . -name '*.go' -not -path './vendor/*'))"; \
+		test -z "$$files" || (printf '%s\n' "$$files" 'gofmt is required' && exit 1)
 
-# 课堂默认 fuzz 5 秒；发现的失败样本会进入 testdata/fuzz，应保留作为回归用例。
 fuzz:
-	go test -run '^$$' -fuzz FuzzNormalizeValues -fuzztime 5s ./internal/rbac
+	go test -run '^$$' -fuzz FuzzNormalizeValuesKeepsAuthorizationInvariants -fuzztime 5s ./internal/rbac
+
+bench:
+	go test -run '^$$' -bench BenchmarkDecisionWithEnvironmentScope -benchmem ./internal/rbac
+
+check: fmt-check vet test-race
+
+quality: fmt-check test vet test-race

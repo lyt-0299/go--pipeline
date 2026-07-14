@@ -2,7 +2,6 @@ package app
 
 import (
 	"bytes"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"gitee.com/nanchu7653072/go--pipeline/internal/config"
+	"gitee.com/nanchu7653072/go--pipeline/internal/event"
 )
 
 func TestAppBootstrapsAndServesHealth(t *testing.T) {
@@ -50,8 +50,8 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 			t.Fatalf("create status=%d body=%s", response.Code, response.Body.String())
 		}
 	}
-	createNode(`{"name":"test-node-01","address":"10.0.0.1:9000","environment":"test"}`)
-	createNode(`{"name":"prod-node-01","address":"10.0.0.2:9000","environment":"prod"}`)
+	createNode(`{"cmdb_asset_id":101,"name":"test-node-01","address":"10.0.0.1:9000","environment":"test"}`)
+	createNode(`{"cmdb_asset_id":202,"name":"prod-node-01","address":"10.0.0.2:9000","environment":"prod"}`)
 
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
 	request.Header.Set("X-User-ID", "2")
@@ -76,23 +76,18 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 		t.Fatalf("denied status=%d body=%s", deniedResponse.Code, deniedResponse.Body.String())
 	}
 
-	// 两次创建应留下两条不可变审计事件；查询本身是读取动作，不重复写审计。
-	auditRequest := httptest.NewRequest(http.MethodGet, "/api/v1/audit/events?action=node.create&result=success", nil)
-	auditRequest.Header.Set("X-User-ID", "1")
-	auditResponse := httptest.NewRecorder()
-	application.Handler().ServeHTTP(auditResponse, auditRequest)
-	if auditResponse.Code != http.StatusOK || !strings.Contains(auditResponse.Body.String(), `"total":2`) {
-		t.Fatalf("audit status=%d body=%s", auditResponse.Code, auditResponse.Body.String())
+	// 只有两次成功创建产生领域事实；被权限中间件拒绝的尝试不是 node.created。
+	var outboxes []event.Outbox
+	if err := application.db.Order("id ASC").Find(&outboxes).Error; err != nil {
+		t.Fatal(err)
 	}
-
-	failedAuditRequest := httptest.NewRequest(
-		http.MethodGet, "/api/v1/audit/events?action=node.create&result=failed&actor_id=2", nil,
-	)
-	failedAuditRequest.Header.Set("X-User-ID", "1")
-	failedAuditResponse := httptest.NewRecorder()
-	application.Handler().ServeHTTP(failedAuditResponse, failedAuditRequest)
-	if failedAuditResponse.Code != http.StatusOK || !strings.Contains(failedAuditResponse.Body.String(), `"total":1`) {
-		t.Fatalf("failed audit status=%d body=%s", failedAuditResponse.Code, failedAuditResponse.Body.String())
+	if len(outboxes) != 2 {
+		t.Fatalf("outbox count=%d", len(outboxes))
+	}
+	for _, item := range outboxes {
+		if item.EventType != event.NodeCreated || item.PublishedAt != nil {
+			t.Fatalf("outbox=%#v", item)
+		}
 	}
 
 	jobRequest := httptest.NewRequest(http.MethodPost, "/api/v1/jobs", bytes.NewBufferString(
@@ -106,19 +101,24 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 		t.Fatalf("submit job status=%d body=%s", jobResponse.Code, jobResponse.Body.String())
 	}
 
-	waitFor(t, 2*time.Second, func() (bool, string) {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
 		getRequest := httptest.NewRequest(http.MethodGet, "/api/v1/jobs/1", nil)
 		getRequest.Header.Set("X-User-ID", "2")
 		getResponse := httptest.NewRecorder()
 		application.Handler().ServeHTTP(getResponse, getRequest)
 		if getResponse.Code == http.StatusOK && strings.Contains(getResponse.Body.String(), `"status":"succeeded"`) {
-			if !strings.Contains(getResponse.Body.String(), `\"name\":\"test-node-01\"`) {
+			if !strings.Contains(getResponse.Body.String(), `"result":{`) ||
+				!strings.Contains(getResponse.Body.String(), `"name":"test-node-01"`) {
 				t.Fatalf("job result=%s", getResponse.Body.String())
 			}
-			return true, getResponse.Body.String()
+			break
 		}
-		return false, fmt.Sprintf("status=%d body=%s", getResponse.Code, getResponse.Body.String())
-	})
+		if time.Now().After(deadline) {
+			t.Fatalf("job did not finish: status=%d body=%s", getResponse.Code, getResponse.Body.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 
 	// stage15 不只测 Repository：这里从 HTTP 创建两步流水线，
 	// 启动 Run，再等待后台 Worker 按顺序将两个步骤都推进到 succeeded。
@@ -143,7 +143,8 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 		t.Fatalf("start run status=%d body=%s", startRunResponse.Code, startRunResponse.Body.String())
 	}
 
-	waitFor(t, 2*time.Second, func() (bool, string) {
+	deadline = time.Now().Add(2 * time.Second)
+	for {
 		getRunRequest := httptest.NewRequest(http.MethodGet, "/api/v1/pipeline-runs/1", nil)
 		getRunRequest.Header.Set("X-User-ID", "1")
 		getRunResponse := httptest.NewRecorder()
@@ -155,31 +156,11 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 			if strings.Count(body, `"status":"succeeded"`) != 3 || !strings.Contains(body, `"current_step":2`) {
 				t.Fatalf("pipeline steps did not finish: %s", body)
 			}
-			return true, body
+			break
 		}
-		return false, fmt.Sprintf("status=%d body=%s", getRunResponse.Code, body)
-	})
-}
-
-// waitFor 轮询最终一致状态，但把最长等待时间和失败时最后一次证据统一收口。
-// probe 返回 done=true 表示条件满足；detail 会在超时时进入测试失败信息。
-func waitFor(t *testing.T, timeout time.Duration, probe func() (done bool, detail string)) {
-	t.Helper()
-	deadline := time.NewTimer(timeout)
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer deadline.Stop()
-	defer ticker.Stop()
-
-	for {
-		done, detail := probe()
-		if done {
-			return
+		if time.Now().After(deadline) {
+			t.Fatalf("pipeline run did not finish: status=%d body=%s", getRunResponse.Code, body)
 		}
-		select {
-		case <-deadline.C:
-			t.Fatalf("condition was not met within %s; last observation: %s", timeout, detail)
-		case <-ticker.C:
-			// 下一轮重新调用 probe，不能缓存旧响应。
-		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

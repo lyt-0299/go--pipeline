@@ -7,11 +7,11 @@ const (
 	StatusRunning   = "running"
 	StatusSucceeded = "succeeded"
 	StatusFailed    = "failed"
-	StatusCanceled  = "canceled"
+	// stage15 用 canceled 表示前序步骤失败后没有执行的步骤；尚未提供用户主动取消入口。
+	StatusCanceled = "canceled"
 
-	// stage15 只允许可控、可重复的节点快照步骤。不接受任意 shell，
-	// 避免课堂演示在没有命令白名单、隔离和秘钥脱敏时就变成远程命令执行器。
-	StepKindNodeSnapshot = "node.snapshot"
+	StepKindNodeSnapshot    = "node.snapshot"
+	StepKindDeploymentImage = "kube.deployment.image"
 )
 
 // Definition 保存“应该怎样执行”。Run 则是某一次执行的历史事实。
@@ -29,37 +29,40 @@ type Definition struct {
 }
 
 type Step struct {
-	ID           uint      `gorm:"primaryKey" json:"id"`
-	DefinitionID uint      `gorm:"not null;uniqueIndex:idx_definition_position" json:"definition_id"`
-	Position     int       `gorm:"not null;uniqueIndex:idx_definition_position" json:"position"`
-	Name         string    `gorm:"size:128;not null" json:"name"`
-	Kind         string    `gorm:"size:64;not null" json:"kind"`
-	NodeID       uint      `gorm:"not null;index" json:"node_id"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID           uint   `gorm:"primaryKey" json:"id"`
+	DefinitionID uint   `gorm:"not null;uniqueIndex:idx_definition_position" json:"definition_id"`
+	Position     int    `gorm:"not null;uniqueIndex:idx_definition_position" json:"position"`
+	Name         string `gorm:"size:128;not null" json:"name"`
+	Kind         string `gorm:"size:64;not null" json:"kind"`
+	NodeID       uint   `gorm:"not null;default:0;index" json:"node_id,omitempty"`
+	// Parameters 是已经校验的执行快照，不直接通过 API 回显，避免以后泄露敏感引用。
+	Parameters string    `gorm:"type:text;not null;default:''" json:"-"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // Run 在创建时记住 DefinitionVersion，并复制当时的步骤快照。
-// 因此后面即使流水线升级到 v2，v1 的运行记录仍然能准确解释。
 type Run struct {
-	ID                uint       `gorm:"primaryKey" json:"id"`
-	DefinitionID      uint       `gorm:"not null;index" json:"definition_id"`
-	DefinitionVersion int        `gorm:"not null" json:"definition_version"`
-	Environment       string     `gorm:"size:64;not null;index" json:"environment"`
-	Status            string     `gorm:"size:16;not null;index" json:"status"`
-	CurrentStep       int        `gorm:"not null;default:0" json:"current_step"`
-	TotalSteps        int        `gorm:"not null" json:"total_steps"`
-	CreatedBy         uint       `gorm:"not null;index" json:"created_by"`
-	RequestID         string     `gorm:"size:128;not null;index" json:"request_id"`
-	Error             string     `gorm:"type:text;not null;default:''" json:"error,omitempty"`
-	CreatedAt         time.Time  `gorm:"index" json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
-	StartedAt         *time.Time `json:"started_at,omitempty"`
-	FinishedAt        *time.Time `json:"finished_at,omitempty"`
-	Steps             []RunStep  `gorm:"foreignKey:RunID" json:"steps"`
+	ID                uint `gorm:"primaryKey" json:"id"`
+	DefinitionID      uint `gorm:"not null;index" json:"definition_id"`
+	DefinitionVersion int  `gorm:"not null" json:"definition_version"`
+	// 普通手工 Run 没有 ExternalKey；管理面发起的发布 Run 使用非空唯一键完成幂等。
+	ExternalKey *string    `gorm:"size:128;uniqueIndex" json:"external_key,omitempty"`
+	Environment string     `gorm:"size:64;not null;index" json:"environment"`
+	Status      string     `gorm:"size:16;not null;index" json:"status"`
+	CurrentStep int        `gorm:"not null;default:0" json:"current_step"`
+	TotalSteps  int        `gorm:"not null" json:"total_steps"`
+	CreatedBy   uint       `gorm:"not null;index" json:"created_by"`
+	RequestID   string     `gorm:"size:128;not null;index" json:"request_id"`
+	ErrorCode   string     `gorm:"size:64;not null;default:''" json:"error_code,omitempty"`
+	Error       string     `gorm:"type:text;not null;default:''" json:"error,omitempty"`
+	CreatedAt   time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	FinishedAt  *time.Time `json:"finished_at,omitempty"`
+	Steps       []RunStep  `gorm:"foreignKey:RunID" json:"steps"`
 }
 
-// RunStep 不只保存 StepID，还复制名称、类型和参数。
-// 这是执行快照；否则 Definition 被改名或删步骤后，旧 Run 会无法审计。
+// RunStep 复制名称、类型、位置和参数。Definition 后续变化不会污染历史 Run。
 type RunStep struct {
 	ID         uint       `gorm:"primaryKey" json:"id"`
 	RunID      uint       `gorm:"not null;uniqueIndex:idx_run_position" json:"run_id"`
@@ -67,12 +70,37 @@ type RunStep struct {
 	Position   int        `gorm:"not null;uniqueIndex:idx_run_position" json:"position"`
 	Name       string     `gorm:"size:128;not null" json:"name"`
 	Kind       string     `gorm:"size:64;not null" json:"kind"`
-	NodeID     uint       `gorm:"not null;index" json:"node_id"`
+	NodeID     uint       `gorm:"not null;default:0;index" json:"node_id,omitempty"`
+	Parameters string     `gorm:"type:text;not null;default:''" json:"-"`
 	Status     string     `gorm:"size:16;not null;index" json:"status"`
 	Result     string     `gorm:"type:text;not null;default:''" json:"result,omitempty"`
+	ErrorCode  string     `gorm:"size:64;not null;default:''" json:"error_code,omitempty"`
 	Error      string     `gorm:"type:text;not null;default:''" json:"error,omitempty"`
 	StartedAt  *time.Time `json:"started_at,omitempty"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
+}
+
+type DeploymentStepParameters struct {
+	Namespace  string `json:"namespace"`
+	Deployment string `json:"deployment"`
+	Container  string `json:"container"`
+	Image      string `json:"image"`
+}
+
+type ReleaseRunSnapshot struct {
+	ExternalKey    string
+	DefinitionName string
+	Environment    string
+	CreatedBy      uint
+	RequestID      string
+	Step           Step
+}
+
+type StepOutcome struct {
+	Status    string
+	Result    string
+	ErrorCode string
+	Error     string
 }
 
 type DefinitionFilter struct {
