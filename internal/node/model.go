@@ -12,7 +12,9 @@ const (
 // DesiredState 是控制端“希望它怎样”，LastSeenAt 是 Agent “实际上最后何时在线”。
 // 两者分开后，节点失联不会把管理员设置的 draining/disabled 意图覆盖掉。
 type Node struct {
-	ID           uint              `gorm:"primaryKey" json:"id"`
+	ID uint `gorm:"primaryKey" json:"id"`
+	// CMDBAssetID 是 Vblog CMDB Host 的稳定主键。跨服务只保存标识，不导入或共享 Vblog 的 GORM Model。
+	CMDBAssetID  uint              `gorm:"not null;index" json:"cmdb_asset_id"`
 	Name         string            `gorm:"size:64;not null;uniqueIndex" json:"name"`
 	Address      string            `gorm:"size:255;not null" json:"address"`
 	Environment  string            `gorm:"size:64;not null;index" json:"environment"`

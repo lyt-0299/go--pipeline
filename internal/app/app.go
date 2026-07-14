@@ -2,10 +2,11 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	stdlog "log"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,8 +16,9 @@ import (
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 
-	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
+	"gitee.com/nanchu7653072/go--pipeline/internal/buildinfo"
 	"gitee.com/nanchu7653072/go--pipeline/internal/config"
+	"gitee.com/nanchu7653072/go--pipeline/internal/event"
 	"gitee.com/nanchu7653072/go--pipeline/internal/health"
 	"gitee.com/nanchu7653072/go--pipeline/internal/httpapi"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
@@ -36,13 +38,96 @@ type App struct {
 }
 
 func New(cfg config.Config, logger *slog.Logger) (*App, error) {
-	// 先创建 SQLite 所在目录，再打开连接。生产数据库通常不需要这一步，
-	// 但本地课程项目若缺少 data/，直接启动也应该成功。
-	if err := ensureSQLiteDirectory(cfg.DBDSN); err != nil {
+	// 服务启动只接受已经迁移的数据库。创建目录、建库和改表属于独立 migrate 命令。
+	if err := requireSQLiteDatabase(cfg.DBDSN); err != nil {
 		return nil, err
 	}
+	db, err := openDatabase(cfg, logger)
+	if err != nil {
+		return nil, err
+	}
+	if err := migrate.Verify(context.Background(), db); err != nil {
+		closeDatabase(db)
+		return nil, fmt.Errorf("verify database migrations (run cmd/migrate first): %w", err)
+	}
+
+	// 依赖装配顺序是 DB -> Repository -> Service -> HTTP Adapter。
+	// 上层只持有下一层抽象，Handler 不直接写 SQL，Repository 也不知道 HTTP。
+	repository := rbac.NewGormRepository(db)
+	service := rbac.NewService(repository)
+	nodeRepository := event.NewNodeRepository(db)
+	nodeService := node.NewService(nodeRepository, service)
+	jobRepository := job.NewGormRepository(db)
+	jobService := job.NewService(jobRepository, nodeRepository, service)
+	kubeRunner, err := kube.New(cfg.KubeMode, cfg.Kubeconfig, cfg.KubeEnvironment)
+	if err != nil {
+		closeDatabase(db)
+		return nil, fmt.Errorf("initialize kubernetes integration: %w", err)
+	}
+	worker := job.NewWorker(jobRepository, job.NewNodeSnapshotExecutor(nodeRepository), logger)
+	if err := worker.Start(context.Background()); err != nil {
+		closeDatabase(db)
+		return nil, fmt.Errorf("start job worker: %w", err)
+	}
+	pipelineRepository := pipeline.NewGormRepository(db)
+	pipelineService := pipeline.NewService(
+		pipelineRepository, nodeRepository, service, kubeRunner.Environment(),
+	)
+	metrics := telemetry.New()
+	pipelineWorker := pipeline.NewWorker(
+		pipelineRepository,
+		pipeline.NewExecutor(nodeRepository, kubeRunner),
+		logger,
+		pipeline.WithObserver(metrics),
+	)
+	if err := pipelineWorker.Start(context.Background()); err != nil {
+		worker.Close()
+		closeDatabase(db)
+		return nil, fmt.Errorf("start pipeline worker: %w", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		pipelineWorker.Close()
+		worker.Close()
+		closeDatabase(db)
+		return nil, fmt.Errorf("get readiness database handle: %w", err)
+	}
+	readiness := health.New(sqlDB, func(ctx context.Context) error { return migrate.Verify(ctx, db) })
+	return &App{
+		db: db, worker: worker, pipelineWorker: pipelineWorker,
+		handler: httpapi.New(
+			service, nodeService, jobService, kubeRunner, pipelineService, metrics, readiness, buildinfo.Current(), logger,
+		).Router(),
+	}, nil
+}
+
+// Migrate is the only application entry point allowed to create the SQLite
+// directory and apply schema changes. It never starts HTTP servers or workers.
+func Migrate(ctx context.Context, cfg config.Config, logger *slog.Logger) (err error) {
+	if err := ensureSQLiteDirectory(cfg.DBDSN); err != nil {
+		return err
+	}
+	db, err := openDatabase(cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		sqlDB, dbErr := db.DB()
+		if dbErr != nil {
+			err = errors.Join(err, dbErr)
+			return
+		}
+		err = errors.Join(err, sqlDB.Close())
+	}()
+	return migrate.Run(ctx, db)
+}
+
+func openDatabase(cfg config.Config, logger *slog.Logger) (*gorm.DB, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	gormLog := gormlogger.New(
-		stdlog.New(os.Stdout, "gorm ", stdlog.LstdFlags),
+		slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 		gormlogger.Config{
 			SlowThreshold: 200 * time.Millisecond,
 			LogLevel:      gormlogger.Warn,
@@ -61,42 +146,7 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database: %w", err)
 	}
-	// stage18 将无历史的启动 AutoMigrate 收口为版本化迁移。
-	// 现在每一组 schema 变化都有稳定版本和已应用记录，重启不会反复执行。
-	if err := migrate.Run(context.Background(), db); err != nil {
-		return nil, fmt.Errorf("migrate database: %w", err)
-	}
-
-	// 依赖装配顺序是 DB -> Repository -> Service -> HTTP Adapter。
-	// 上层只持有下一层抽象，Handler 不直接写 SQL，Repository 也不知道 HTTP。
-	repository := rbac.NewGormRepository(db)
-	if err := repository.Seed(context.Background()); err != nil {
-		return nil, fmt.Errorf("seed rbac data: %w", err)
-	}
-	service := rbac.NewService(repository)
-	nodeRepository := node.NewGormRepository(db)
-	nodeService := node.NewService(nodeRepository, service)
-	auditRepository := audit.NewGormRepository(db)
-	auditService := audit.NewService(auditRepository)
-	jobRepository := job.NewGormRepository(db)
-	jobService := job.NewService(jobRepository, nodeRepository, service)
-	worker := job.NewWorker(jobRepository, job.NewNodeSnapshotExecutor(nodeRepository), logger)
-	worker.Start(context.Background())
-	kubeService, err := kube.New(cfg.KubeMode, cfg.Kubeconfig)
-	if err != nil {
-		worker.Close()
-		return nil, fmt.Errorf("initialize kubernetes integration: %w", err)
-	}
-	pipelineRepository := pipeline.NewGormRepository(db)
-	pipelineService := pipeline.NewService(pipelineRepository, nodeRepository, service)
-	metrics := telemetry.New()
-	readiness := health.New(db)
-	pipelineWorker := pipeline.NewWorker(pipelineRepository, pipeline.NewSnapshotExecutor(nodeRepository), metrics, logger)
-	pipelineWorker.Start(context.Background())
-	return &App{
-		db: db, worker: worker, pipelineWorker: pipelineWorker,
-		handler: httpapi.New(service, nodeService, auditService, jobService, kubeService, pipelineService, metrics, readiness, logger).Router(),
-	}, nil
+	return db, nil
 }
 
 func (a *App) Handler() http.Handler { return a.handler }
@@ -118,10 +168,11 @@ func (a *App) Close() error {
 }
 
 func ensureSQLiteDirectory(dsn string) error {
-	if dsn == ":memory:" || strings.HasPrefix(dsn, "file:") {
-		return nil
+	path, err := sqliteFilePath(dsn)
+	if err != nil {
+		return err
 	}
-	directory := filepath.Dir(dsn)
+	directory := filepath.Dir(path)
 	if directory == "." {
 		return nil
 	}
@@ -129,4 +180,46 @@ func ensureSQLiteDirectory(dsn string) error {
 		return fmt.Errorf("create database directory: %w", err)
 	}
 	return nil
+}
+
+func requireSQLiteDatabase(dsn string) error {
+	path, err := sqliteFilePath(dsn)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("sqlite database must exist before server start: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("sqlite database path is not a regular file")
+	}
+	return nil
+}
+
+func sqliteFilePath(dsn string) (string, error) {
+	if dsn == ":memory:" || strings.Contains(dsn, "mode=memory") || strings.HasPrefix(dsn, "file::memory:") {
+		return "", fmt.Errorf("delivery commands require a file-backed SQLite database")
+	}
+	path := dsn
+	if strings.HasPrefix(path, "file:") {
+		path = strings.TrimPrefix(path, "file:")
+		path, _, _ = strings.Cut(path, "?")
+		decoded, err := url.PathUnescape(path)
+		if err != nil {
+			return "", fmt.Errorf("decode sqlite database path: %w", err)
+		}
+		path = decoded
+	}
+	if strings.TrimSpace(path) == "" {
+		return "", fmt.Errorf("sqlite database path is empty")
+	}
+	return path, nil
+}
+
+func closeDatabase(db *gorm.DB) {
+	sqlDB, err := db.DB()
+	if err == nil && sqlDB != nil {
+		_ = sqlDB.Close()
+	}
 }

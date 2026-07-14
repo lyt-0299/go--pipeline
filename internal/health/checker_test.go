@@ -2,26 +2,26 @@ package health
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
-func TestReadyFailsAfterDatabasePoolIsClosed(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file:health?mode=memory&cache=shared"), &gorm.Config{})
+func TestCheckerReportsVerificationFailure(t *testing.T) {
+	gormDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	checker := New(db)
-	if err := checker.Ready(context.Background()); err != nil {
-		t.Fatalf("ready database: %v", err)
-	}
-	sqlDB, _ := db.DB()
-	if err := sqlDB.Close(); err != nil {
+	sqlDB, err := gormDB.DB()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checker.Ready(context.Background()); err == nil {
-		t.Fatal("expected closed database to fail readiness")
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	boom := errors.New("migration missing")
+	err = New(sqlDB, func(context.Context) error { return boom }).Check(context.Background())
+	if !errors.Is(err, boom) {
+		t.Fatalf("error=%v", err)
 	}
 }

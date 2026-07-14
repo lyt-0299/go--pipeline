@@ -2,45 +2,59 @@ package rbac
 
 import (
 	"context"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
 )
 
 func FuzzNormalizeValuesKeepsAuthorizationInvariants(f *testing.F) {
-	// Seed 不只放“正常”输入，还要放空值、重复、通配符和大小写。
-	// go test 会先把所有 seed 当普通用例执行；-fuzz 才会继续生成新输入。
 	f.Add("test,prod,test")
 	f.Add(" *,prod ")
 	f.Add("TEST,, staging ")
 	f.Add("")
+	f.Add(strings.Repeat("x", 129) + ",prod")
 
 	f.Fuzz(func(t *testing.T, raw string) {
-		// 避免一个超大 fuzz 样本在教学机上制造无意义的内存压力。
-		if len(raw) > 16*1024 {
+		// This is a harness resource bound, not an API body-size policy.
+		if len(raw) > 16<<10 {
 			t.Skip()
 		}
-		got := normalizeValues(strings.Split(raw, ","))
-		if len(got) == 1 && got[0] == "*" {
-			return
+		input := strings.Split(raw, ",")
+		before := append([]string(nil), input...)
+		got := normalizeValues(input)
+		if !reflect.DeepEqual(input, before) {
+			t.Fatalf("normalizeValues mutated input: before=%#v after=%#v", before, input)
 		}
-		if !sort.StringsAreSorted(got) {
-			t.Fatalf("result is not sorted: %#v", got)
+		want := referenceNormalizeValues(input)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("normalizeValues(%q)=%#v want=%#v", raw, got, want)
 		}
-		seen := make(map[string]struct{}, len(got))
-		for _, value := range got {
-			if value == "" || value != strings.ToLower(strings.TrimSpace(value)) || len(value) > 128 {
-				t.Fatalf("invalid normalized value %q from %q", value, raw)
-			}
-			if value == "*" {
-				t.Fatalf("wildcard must be the only result: %#v", got)
-			}
-			if _, exists := seen[value]; exists {
-				t.Fatalf("duplicate value %q in %#v", value, got)
-			}
-			seen[value] = struct{}{}
+		if again := normalizeValues(got); !reflect.DeepEqual(got, again) {
+			t.Fatalf("normalization is not idempotent: first=%#v again=%#v", got, again)
 		}
 	})
+}
+
+// referenceNormalizeValues is an independent test oracle: it does not call the
+// production helper and therefore catches an implementation that always returns empty.
+func referenceNormalizeValues(values []string) []string {
+	set := make(map[string]bool, len(values))
+	for _, raw := range values {
+		value := strings.ToLower(strings.TrimSpace(raw))
+		if value == "*" {
+			return []string{"*"}
+		}
+		if value != "" && len(value) <= 128 {
+			set[value] = true
+		}
+	}
+	result := make([]string, 0, len(set))
+	for value := range set {
+		result = append(result, value)
+	}
+	sort.Strings(result)
+	return result
 }
 
 func BenchmarkDecisionWithEnvironmentScope(b *testing.B) {
@@ -50,10 +64,9 @@ func BenchmarkDecisionWithEnvironmentScope(b *testing.B) {
 	})
 	ctx := context.Background()
 	b.ReportAllocs()
-	// Go 1.24+ 的 B.Loop 会管理计时边界，并阻止循环内结果被编译器整体消除。
 	for b.Loop() {
 		decision, err := service.Decide(ctx, 2, "pipeline:read", "environment")
-		if err != nil || !decision.Allowed {
+		if err != nil || !decision.Allowed || len(decision.Scope) != 3 {
 			b.Fatalf("decision=%#v error=%v", decision, err)
 		}
 	}

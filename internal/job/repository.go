@@ -2,6 +2,7 @@ package job
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -10,8 +11,10 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("job not found")
-	ErrNoJob    = errors.New("no queued job")
+	ErrNotFound          = errors.New("job not found")
+	ErrNoJob             = errors.New("no queued job")
+	ErrInvalidTransition = errors.New("invalid job transition")
+	ErrStateChanged      = errors.New("job state changed")
 )
 
 type Repository interface {
@@ -19,7 +22,7 @@ type Repository interface {
 	Get(context.Context, uint) (Job, error)
 	List(context.Context, Filter) ([]Job, int64, error)
 	ClaimNext(context.Context, time.Time) (Job, error)
-	Finish(context.Context, uint, string, string, string, time.Time) error
+	Finish(context.Context, uint, string, json.RawMessage, string, string, time.Time) error
 }
 
 type GormRepository struct{ db *gorm.DB }
@@ -49,7 +52,7 @@ func (r *GormRepository) List(ctx context.Context, filter Filter) ([]Job, int64,
 		return []Job{}, 0, nil
 	}
 	db := r.db.WithContext(ctx).Model(&Job{})
-	if !(len(filter.Environments) == 1 && filter.Environments[0] == "*") {
+	if !hasWildcard(filter.Environments) {
 		db = db.Where("environment IN ?", filter.Environments)
 	}
 	if len(filter.Statuses) > 0 {
@@ -103,19 +106,35 @@ func (r *GormRepository) ClaimNext(ctx context.Context, now time.Time) (Job, err
 func (r *GormRepository) Finish(
 	ctx context.Context,
 	id uint,
-	status, resultText, errorText string,
+	status string,
+	resultJSON json.RawMessage,
+	errorCode string,
+	errorText string,
 	finishedAt time.Time,
 ) error {
+	if !canTransition(StatusRunning, status) {
+		return fmt.Errorf("%w: running -> %s", ErrInvalidTransition, status)
+	}
 	result := r.db.WithContext(ctx).Model(&Job{}).
 		Where("id = ? AND status = ?", id, StatusRunning).
 		Updates(map[string]any{
-			"status": status, "result": resultText, "error": errorText, "finished_at": finishedAt,
+			"status": status, "result": []byte(resultJSON), "error_code": errorCode,
+			"error": errorText, "finished_at": finishedAt,
 		})
 	if result.Error != nil {
 		return fmt.Errorf("finish job: %w", result.Error)
 	}
 	if result.RowsAffected == 0 {
-		return ErrNotFound
+		return ErrStateChanged
 	}
 	return nil
+}
+
+func hasWildcard(values []string) bool {
+	for _, value := range values {
+		if value == "*" {
+			return true
+		}
+	}
+	return false
 }
