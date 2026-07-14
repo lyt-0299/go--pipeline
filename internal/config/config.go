@@ -5,25 +5,29 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 type Config struct {
-	Addr       string
-	DBDSN      string
-	Level      string
-	KubeMode   string
-	Kubeconfig string
+	Addr            string
+	DBDSN           string
+	Level           string
+	KubeMode        string
+	Kubeconfig      string
+	KubeEnvironment string
 }
 
 func Load() (Config, error) {
 	// 课程项目给出可运行默认值，同时允许容器或 systemd 用环境变量覆盖。
 	// 配置统一在这里读取，业务包因此不需要到处调用 os.Getenv。
 	cfg := Config{
-		Addr:       envOrDefault("PIPELINE_ADDR", ":8090"),
-		DBDSN:      envOrDefault("PIPELINE_DB_DSN", "data/pipeline.db"),
-		Level:      strings.ToLower(envOrDefault("PIPELINE_LOG_LEVEL", "info")),
-		KubeMode:   strings.ToLower(envOrDefault("PIPELINE_KUBE_MODE", "disabled")),
-		Kubeconfig: strings.TrimSpace(os.Getenv("PIPELINE_KUBECONFIG")),
+		Addr:            envOrDefault("PIPELINE_ADDR", ":8090"),
+		DBDSN:           envOrDefault("PIPELINE_DB_DSN", "data/pipeline.db"),
+		Level:           strings.ToLower(envOrDefault("PIPELINE_LOG_LEVEL", "info")),
+		KubeMode:        strings.ToLower(envOrDefault("PIPELINE_KUBE_MODE", "disabled")),
+		Kubeconfig:      strings.TrimSpace(os.Getenv("PIPELINE_KUBECONFIG")),
+		KubeEnvironment: strings.ToLower(envOrDefault("PIPELINE_KUBE_ENVIRONMENT", "test")),
 	}
 	if !strings.HasPrefix(cfg.Addr, ":") && !strings.Contains(cfg.Addr, ":") {
 		return Config{}, fmt.Errorf("PIPELINE_ADDR must be host:port or :port")
@@ -40,6 +44,9 @@ func Load() (Config, error) {
 	}
 	if cfg.KubeMode == "kubeconfig" && cfg.Kubeconfig == "" {
 		return Config{}, fmt.Errorf("PIPELINE_KUBECONFIG is required in kubeconfig mode")
+	}
+	if problems := validation.IsDNS1123Label(cfg.KubeEnvironment); len(problems) > 0 {
+		return Config{}, fmt.Errorf("PIPELINE_KUBE_ENVIRONMENT must be a DNS label")
 	}
 	return cfg, nil
 }

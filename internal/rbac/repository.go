@@ -86,15 +86,34 @@ func (r *GormRepository) Seed(ctx context.Context) error {
 	// Seed 允许每次启动重复执行。OnConflict DoNothing 保证已有记录不会重复，
 	// 这叫幂等：执行一次和执行多次得到相同的最终授权关系。
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// stage14 用与 Vblog 相同的细粒度权限码替换旧 kube:read。先删关系再删权限，
+		// 避免升级已有课堂数据库后旧授权仍悄悄生效。
+		var deprecated []Permission
+		if err := tx.Where("code IN ?", []string{"kube:read"}).Find(&deprecated).Error; err != nil {
+			return err
+		}
+		if len(deprecated) > 0 {
+			ids := make([]uint, 0, len(deprecated))
+			for _, permission := range deprecated {
+				ids = append(ids, permission.ID)
+			}
+			if err := tx.Where("permission_id IN ?", ids).Delete(&RolePermission{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("id IN ?", ids).Delete(&Permission{}).Error; err != nil {
+				return err
+			}
+		}
+
 		permissions := []Permission{
 			{Code: "pipeline:read", Name: "查看流水线"},
 			{Code: "pipeline:run", Name: "执行流水线"},
 			{Code: "node:read", Name: "查看执行节点"},
 			{Code: "node:write", Name: "维护执行节点"},
-			{Code: "audit:read", Name: "查看审计事件"},
 			{Code: "job:read", Name: "查看异步任务"},
 			{Code: "job:submit", Name: "提交异步任务"},
-			{Code: "kube:read", Name: "查看 Kubernetes 工作负载"},
+			{Code: "k8s:deployment:list", Name: "查看 Kubernetes Deployment"},
+			{Code: "k8s:deployment:patch", Name: "更新 Kubernetes Deployment 镜像"},
 			{Code: "rbac:grant", Name: "配置角色权限"},
 		}
 		for i := range permissions {
@@ -128,7 +147,9 @@ func (r *GormRepository) Seed(ctx context.Context) error {
 			}
 		}
 		var viewerPermissions []Permission
-		if err := tx.Where("code IN ?", []string{"pipeline:read", "node:read", "job:read", "job:submit"}).Find(&viewerPermissions).Error; err != nil {
+		if err := tx.Where("code IN ?", []string{
+			"pipeline:read", "node:read", "job:read", "job:submit", "k8s:deployment:list",
+		}).Find(&viewerPermissions).Error; err != nil {
 			return err
 		}
 		for _, permission := range viewerPermissions {
