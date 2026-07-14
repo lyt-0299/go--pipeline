@@ -82,6 +82,12 @@ func (c *Client) Snapshot(
 	runID uint,
 	stepID uint,
 ) (Snapshot, error) {
+	// A typed nil *Client stored in an interface is not equal to nil. Fail
+	// closed here instead of turning a dependency-injection mistake into a
+	// Worker panic.
+	if c == nil {
+		return Snapshot{}, fmt.Errorf("%w: client is nil", ErrUnavailable)
+	}
 	if ctx == nil || runID == 0 || stepID == 0 {
 		return Snapshot{}, fmt.Errorf("%w: context, run_id and step_id are required", ErrInvalidArgument)
 	}
@@ -106,6 +112,9 @@ func (c *Client) Snapshot(
 }
 
 func (c *Client) connection(address string) (*grpc.ClientConn, error) {
+	if c == nil {
+		return nil, fmt.Errorf("%w: client is nil", ErrUnavailable)
+	}
 	address = strings.TrimSpace(address)
 	host, portText, err := net.SplitHostPort(address)
 	port, portErr := strconv.Atoi(portText)
@@ -134,6 +143,9 @@ func (c *Client) connection(address string) (*grpc.ClientConn, error) {
 }
 
 func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
 	// Transfer ownership of the complete map while locked, then release network
 	// resources outside the critical section.
 	c.mu.Lock()

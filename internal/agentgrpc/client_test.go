@@ -182,3 +182,21 @@ func TestNewClientValidatesSecretAndTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestNilClientFailsClosed(t *testing.T) {
+	var client *Client
+	var dependency interface {
+		Snapshot(context.Context, string, uint, uint) (Snapshot, error)
+	} = client
+	if dependency == nil {
+		t.Fatal("typed nil should demonstrate a non-nil interface value")
+	}
+	if _, err := dependency.Snapshot(
+		context.Background(), "127.0.0.1:9091", 1, 1,
+	); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("nil client error=%v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("nil client Close() error=%v", err)
+	}
+}
