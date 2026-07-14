@@ -1,4 +1,19 @@
 services:
+  migrate:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+        COMMIT: ${COMMIT:-unknown}
+        BUILD_TIME: ${BUILD_TIME:-unknown}
+    image: go-pipeline:stage20
+    entrypoint: ["/usr/local/bin/go-pipeline-migrate"]
+    environment:
+      PIPELINE_DB_DSN: /app/data/pipeline.db
+      PIPELINE_KUBE_MODE: disabled
+    volumes:
+      - pipeline-data:/app/data
+
   pipeline:
     build:
       context: .
@@ -6,37 +21,26 @@ services:
         VERSION: ${VERSION:-dev}
         COMMIT: ${COMMIT:-unknown}
         BUILD_TIME: ${BUILD_TIME:-unknown}
-    ports:
-      - "8090:8090"
+    image: go-pipeline:stage20
     environment:
-      PIPELINE_ADDR: ":8090"
+      PIPELINE_ADDR: :8090
       PIPELINE_DB_DSN: /app/data/pipeline.db
       PIPELINE_KUBE_MODE: disabled
-      PIPELINE_AGENT_SHARED_TOKEN: ${PIPELINE_AGENT_SHARED_TOKEN:?set PIPELINE_AGENT_SHARED_TOKEN}
+      PIPELINE_AGENT_SHARED_TOKEN: ${PIPELINE_AGENT_SHARED_TOKEN:-}
+      PIPELINE_REDIS_ADDR: ${PIPELINE_REDIS_ADDR:-}
+      PIPELINE_REDIS_USERNAME: ${PIPELINE_REDIS_USERNAME:-}
+      PIPELINE_REDIS_PASSWORD: ${PIPELINE_REDIS_PASSWORD:-}
+      PIPELINE_REDIS_DB: ${PIPELINE_REDIS_DB:-0}
+      PIPELINE_REDIS_LEASE_TTL: ${PIPELINE_REDIS_LEASE_TTL:-30s}
+      PIPELINE_KAFKA_BROKERS: ${PIPELINE_KAFKA_BROKERS:-}
+      PIPELINE_KAFKA_TOPIC: ${PIPELINE_KAFKA_TOPIC:-pipeline.events}
+    ports:
+      - "8090:8090"
     volumes:
       - pipeline-data:/app/data
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8090/readyz"]
-      interval: 10s
-      timeout: 2s
-      retries: 5
-      start_period: 10s
-    restart: unless-stopped
-
-  agent:
-    build:
-      context: .
-      args:
-        VERSION: ${VERSION:-dev}
-        COMMIT: ${COMMIT:-unknown}
-        BUILD_TIME: ${BUILD_TIME:-unknown}
-    entrypoint: ["/usr/local/bin/pipeline-agent"]
-    environment:
-      PIPELINE_AGENT_ADDR: ":9091"
-      PIPELINE_AGENT_ID: compose-agent-01
-      PIPELINE_AGENT_CAPACITY: "2"
-      PIPELINE_AGENT_SHARED_TOKEN: ${PIPELINE_AGENT_SHARED_TOKEN:?set PIPELINE_AGENT_SHARED_TOKEN}
-    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
   pipeline-data:

@@ -2,8 +2,6 @@ package buildinfo
 
 import "runtime"
 
-// Version、Commit 和 BuildTime 在构建时通过 -ldflags -X 覆盖。
-// 保留 dev/unknown 默认值，让 go run 和单元测试不需要特殊脚本。
 var (
 	Version   = "dev"
 	Commit    = "unknown"

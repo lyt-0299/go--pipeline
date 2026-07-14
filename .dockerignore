@@ -1,0 +1,10 @@
+.git
+.gitignore
+.env
+.idea
+.vscode
+bin
+data
+*.db
+*.log
+coverage.out

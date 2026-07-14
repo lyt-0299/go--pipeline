@@ -31,10 +31,14 @@ end
 return 0
 `)
 
+// Manager implements pipeline.Gate without importing the pipeline package.
+// The consuming package owns the interface; this concrete adapter owns Redis
+// command semantics and the renewal goroutine.
 type Manager struct {
-	client *redis.Client
-	prefix string
-	ttl    time.Duration
+	client     *redis.Client
+	prefix     string
+	ttl        time.Duration
+	renewEvery time.Duration
 }
 
 type Lease struct {
@@ -43,21 +47,28 @@ type Lease struct {
 	token   string
 }
 
-func NewManager(client *redis.Client, prefix string, ttl time.Duration) *Manager {
-	return &Manager{client: client, prefix: prefix, ttl: ttl}
+func NewManager(client *redis.Client, prefix string, ttl time.Duration) (*Manager, error) {
+	return newManager(client, prefix, ttl, ttl/3)
+}
+
+func newManager(client *redis.Client, prefix string, ttl, renewEvery time.Duration) (*Manager, error) {
+	if client == nil || prefix == "" || ttl < time.Millisecond || renewEvery < time.Millisecond || renewEvery >= ttl {
+		return nil, fmt.Errorf("%w: client, prefix and ttl > renew interval >= 1ms are required", ErrInvalidLease)
+	}
+	return &Manager{client: client, prefix: prefix, ttl: ttl, renewEvery: renewEvery}, nil
 }
 
 func (m *Manager) Acquire(ctx context.Context, name string) (*Lease, error) {
-	if m == nil || m.client == nil || m.ttl <= 0 || name == "" {
-		return nil, fmt.Errorf("%w: client, non-empty name and positive ttl are required", ErrInvalidLease)
+	if m == nil || m.client == nil || ctx == nil || name == "" || m.ttl < time.Millisecond {
+		return nil, fmt.Errorf("%w: manager, context, name and positive millisecond ttl are required", ErrInvalidLease)
 	}
 	token, err := randomToken()
 	if err != nil {
 		return nil, err
 	}
 	key := m.prefix + name
-	// SetNX + TTL 必须是同一条 Redis 命令。若先 SETNX 再 EXPIRE，
-	// 进程在两条命令之间崩溃会留下永不过期的死锁。
+	// go-redis encodes NX and the TTL in one SET command. Splitting SETNX and
+	// EXPIRE would leave a permanent key if the process died between them.
 	ok, err := m.client.SetNX(ctx, key, token, m.ttl).Result()
 	if err != nil {
 		return nil, fmt.Errorf("acquire redis lease: %w", err)
@@ -69,7 +80,12 @@ func (m *Manager) Acquire(ctx context.Context, name string) (*Lease, error) {
 }
 
 func (l *Lease) Renew(ctx context.Context) error {
-	result, err := renewScript.Run(ctx, l.manager.client, []string{l.key}, l.token, l.manager.ttl.Milliseconds()).Int64()
+	if l == nil || l.manager == nil || l.manager.client == nil || ctx == nil {
+		return ErrInvalidLease
+	}
+	result, err := renewScript.Run(
+		ctx, l.manager.client, []string{l.key}, l.token, l.manager.ttl.Milliseconds(),
+	).Int64()
 	if err != nil {
 		return fmt.Errorf("renew redis lease: %w", err)
 	}
@@ -80,8 +96,10 @@ func (l *Lease) Renew(ctx context.Context) error {
 }
 
 func (l *Lease) Release(ctx context.Context) error {
-	// 不能直接 DEL：旧 Worker 暂停超过 TTL 后，新 Worker 可能已拿到同名租约。
-	// 只有 value 仍是自己的随机 token 时才能删除，避免旧 Worker 误删新锁。
+	if l == nil || l.manager == nil || l.manager.client == nil || ctx == nil {
+		return ErrInvalidLease
+	}
+	// A delayed owner must not delete a value installed by a newer owner.
 	result, err := releaseScript.Run(ctx, l.manager.client, []string{l.key}, l.token).Int64()
 	if err != nil {
 		return fmt.Errorf("release redis lease: %w", err)
@@ -92,21 +110,63 @@ func (l *Lease) Release(ctx context.Context) error {
 	return nil
 }
 
-// Enter 满足 pipeline.Gate，当前使用一个全局 worker 租约保证
-// 多个 Server 实例中只有一个进入 ClaimNextStep + Execute 区间。
-func (m *Manager) Enter(ctx context.Context) (func() error, bool, error) {
-	lease, err := m.Acquire(ctx, "pipeline-worker")
+// Within acquires the global Pipeline permit, renews it while work runs, and
+// cancels work as soon as Redis can no longer prove ownership. entered=false
+// with a nil error is normal competition; Redis failures remain errors.
+func (m *Manager) Within(parent context.Context, work func(context.Context) error) (bool, error) {
+	if parent == nil || work == nil {
+		return false, fmt.Errorf("%w: parent context and work are required", ErrInvalidLease)
+	}
+	lease, err := m.Acquire(parent, "pipeline-worker")
 	if errors.Is(err, ErrLeaseHeld) {
-		return nil, false, nil
+		return false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
-	return func() error {
-		releaseCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		return lease.Release(releaseCtx)
-	}, true, nil
+
+	leaseCtx, cancelLease := context.WithCancelCause(parent)
+	renewed := make(chan error, 1)
+	go func() {
+		renewed <- lease.renewUntilCanceled(leaseCtx, cancelLease)
+	}()
+
+	workErr := work(leaseCtx)
+	// Stop the ticker owner and wait before releasing, so PEXPIRE cannot race
+	// with the final compare-and-delete after this function returns.
+	cancelLease(context.Canceled)
+	renewErr := <-renewed
+
+	releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(parent), time.Second)
+	releaseErr := lease.Release(releaseCtx)
+	cancelRelease()
+	if renewErr != nil && errors.Is(releaseErr, ErrLeaseLost) {
+		// The renewal error already describes the ownership loss; a second copy
+		// from compare-and-delete adds no new branch information.
+		releaseErr = nil
+	}
+	return true, errors.Join(workErr, renewErr, releaseErr)
+}
+
+func (l *Lease) renewUntilCanceled(ctx context.Context, cancel context.CancelCauseFunc) error {
+	ticker := time.NewTicker(l.manager.renewEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if err := l.Renew(ctx); err != nil {
+				// A concurrent normal shutdown may cancel the Redis command. It is
+				// already represented by the parent Context, not a lease failure.
+				if ctx.Err() != nil {
+					return nil
+				}
+				cancel(err)
+				return err
+			}
+		}
+	}
 }
 
 func randomToken() (string, error) {

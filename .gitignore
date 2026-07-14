@@ -1,7 +1,7 @@
 /data/
+/bin/
 /.idea/
 /.vscode/
 .DS_Store
 coverage.out
 pipeline-server
-/bin/

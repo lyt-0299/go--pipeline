@@ -3,6 +3,7 @@ module gitee.com/nanchu7653072/go--pipeline
 go 1.26.0
 
 require (
+	gitee.com/nanchu7653072/go-pipeline-agent v0.0.0-20260714164842-846cc9749ecd
 	github.com/alicebob/miniredis/v2 v2.38.0
 	github.com/gin-gonic/gin v1.12.0
 	github.com/mattn/go-sqlite3 v1.14.22
