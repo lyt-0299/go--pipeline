@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -13,7 +14,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/kube"
 	"gitee.com/nanchu7653072/go--pipeline/internal/node"
@@ -22,34 +22,38 @@ import (
 )
 
 const (
-	userIDKey            = "identity.user_id"
-	requestIDKey         = "request.id"
-	auditActionKey       = "audit.action"
-	auditResourceTypeKey = "audit.resource_type"
-	auditResourceIDKey   = "audit.resource_id"
+	userIDKey    = "identity.user_id"
+	requestIDKey = "request.id"
 )
 
 type Server struct {
 	rbac      *rbac.Service
 	nodes     *node.Service
-	audit     *audit.Service
 	jobs      *job.Service
-	kube      *kube.Service
+	kube      *kube.Runner
 	pipelines *pipeline.Service
 	logger    *slog.Logger
 }
 
-func New(rbacService *rbac.Service, nodeService *node.Service, auditService *audit.Service, jobService *job.Service, kubeService *kube.Service, pipelineService *pipeline.Service, logger *slog.Logger) *Server {
-	return &Server{rbac: rbacService, nodes: nodeService, audit: auditService, jobs: jobService, kube: kubeService, pipelines: pipelineService, logger: logger}
+func New(
+	rbacService *rbac.Service,
+	nodeService *node.Service,
+	jobService *job.Service,
+	kubeRunner *kube.Runner,
+	pipelineService *pipeline.Service,
+	logger *slog.Logger,
+) *Server {
+	return &Server{
+		rbac: rbacService, nodes: nodeService, jobs: jobService,
+		kube: kubeRunner, pipelines: pipelineService, logger: logger,
+	}
 }
 
 func (s *Server) Router() http.Handler {
 	router := gin.New()
 	// 中间件按注册顺序进入、反向退出：requestID 先准备关联编号，日志才能在请求
 	// 完成后带上同一个编号；Recovery 则兜住后续 Handler 的意外 panic。
-	// auditRequest 放在 Recovery 之前：内部 Handler 即使 panic，Recovery 写完 500 后，
-	// auditRequest 仍能看到最终状态并记录失败结果。
-	router.Use(s.requestID(), s.requestLog(), s.auditRequest(), gin.Recovery())
+	router.Use(s.requestID(), s.requestLog(), gin.Recovery())
 	router.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "go-pipeline"})
 	})
@@ -58,18 +62,20 @@ func (s *Server) Router() http.Handler {
 	api.Use(s.devIdentity())
 	api.GET("/me/permissions", s.myPermissions)
 	api.GET("/me/decision", s.myDecision)
-	api.PUT("/roles/:id/scopes", s.withAudit("rbac.scope.replace", "role"), s.require("rbac:grant"), s.replaceRoleScopes)
+	api.PUT("/roles/:id/scopes", s.require("rbac:grant"), s.replaceRoleScopes)
 	api.GET("/nodes", s.require("node:read"), s.listNodes)
-	api.POST("/nodes", s.withAudit("node.create", "node"), s.require("node:write"), s.createNode)
+	api.POST("/nodes", s.require("node:write"), s.createNode)
 	api.POST("/nodes/:id/heartbeat", s.require("node:write"), s.heartbeatNode)
-	api.GET("/audit/events", s.require("audit:read"), s.listAuditEvents)
 	api.GET("/jobs", s.require("job:read"), s.listJobs)
 	api.GET("/jobs/:id", s.require("job:read"), s.getJob)
-	api.POST("/jobs", s.withAudit("job.submit", "job"), s.require("job:submit"), s.submitJob)
-	api.GET("/kube/namespaces/:namespace/deployments", s.require("kube:read"), s.listDeployments)
+	api.POST("/jobs", s.require("job:submit"), s.submitJob)
+	api.GET("/kube/namespaces/:namespace/deployments",
+		s.require("k8s:deployment:list"), s.listDeployments)
+	api.PATCH("/kube/namespaces/:namespace/deployments/:name/image",
+		s.require("k8s:deployment:patch"), s.updateDeploymentImage)
 	api.GET("/pipelines", s.require("pipeline:read"), s.listPipelines)
-	api.POST("/pipelines", s.withAudit("pipeline.create", "pipeline"), s.require("pipeline:write"), s.createPipeline)
-	api.POST("/pipelines/:id/runs", s.withAudit("pipeline.run", "pipeline_run"), s.require("pipeline:run"), s.startPipelineRun)
+	api.POST("/pipelines", s.require("pipeline:write"), s.createPipeline)
+	api.POST("/pipelines/:id/runs", s.require("pipeline:run"), s.startPipelineRun)
 	api.GET("/pipeline-runs/:id", s.require("pipeline:read"), s.getPipelineRun)
 	return router
 }
@@ -169,7 +175,7 @@ func (s *Server) requestID() gin.HandlerFunc {
 		// 允许网关传入关联编号，便于跨服务查日志；没有时由当前服务生成。
 		// 限制长度可以避免恶意请求把超长 Header 写进日志。
 		requestID := strings.TrimSpace(c.GetHeader("X-Request-ID"))
-		if requestID == "" || len(requestID) > 128 {
+		if requestID == "" || len(requestID) > 64 {
 			requestID = newRequestID()
 		}
 		c.Set(requestIDKey, requestID)
@@ -207,16 +213,27 @@ func (s *Server) writeError(c *gin.Context, err error) {
 	code := "INTERNAL"
 	message := "internal server error"
 	switch {
+	case errors.Is(err, context.Canceled):
+		status, code, message = 499, "CANCELED", "request canceled"
+	case errors.Is(err, errJobPayloadTooLarge):
+		status, code, message = http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "job payload is too large"
+	case errors.Is(err, errKubePayloadTooLarge):
+		status, code, message = http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "kubernetes payload is too large"
 	case errors.Is(err, rbac.ErrInvalidArgument):
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, node.ErrInvalidArgument):
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
-	case errors.Is(err, audit.ErrInvalidArgument):
-		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, job.ErrInvalidArgument):
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, kube.ErrInvalidArgument):
-		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
+		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", "invalid kubernetes request"
+		var apiError *kube.APIError
+		if !errors.As(err, &apiError) {
+			// Runner 的本地校验文案来自受控字符串；API Server cause 只写日志。
+			message = err.Error()
+		}
+	case errors.Is(err, kube.ErrContainerNotFound):
+		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", "deployment container not found"
 	case errors.Is(err, pipeline.ErrInvalidArgument):
 		status, code, message = http.StatusBadRequest, "INVALID_ARGUMENT", err.Error()
 	case errors.Is(err, rbac.ErrRoleNotFound):
@@ -227,6 +244,10 @@ func (s *Server) writeError(c *gin.Context, err error) {
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "job not found"
 	case errors.Is(err, pipeline.ErrNotFound):
 		status, code, message = http.StatusNotFound, "NOT_FOUND", "pipeline resource not found"
+	case errors.Is(err, kube.ErrNotFound):
+		status, code, message = http.StatusNotFound, "NOT_FOUND", "kubernetes resource not found"
+	case errors.Is(err, kube.ErrResourceExpired):
+		status, code, message = http.StatusGone, "KUBERNETES_RESOURCE_EXPIRED", "kubernetes list snapshot expired; refresh the list"
 	case errors.Is(err, node.ErrConflict):
 		status, code, message = http.StatusConflict, "CONFLICT", "node already exists"
 	case errors.Is(err, node.ErrForbidden):
@@ -235,12 +256,21 @@ func (s *Server) writeError(c *gin.Context, err error) {
 		status, code, message = http.StatusForbidden, "FORBIDDEN", "job access forbidden"
 	case errors.Is(err, pipeline.ErrForbidden):
 		status, code, message = http.StatusForbidden, "FORBIDDEN", "pipeline access forbidden"
+	case errors.Is(err, kube.ErrConflict):
+		status, code, message = http.StatusConflict, "CONFLICT", "kubernetes resource changed concurrently"
+	case errors.Is(err, pipeline.ErrConflict):
+		status, code, message = http.StatusConflict, "CONFLICT", "pipeline state conflict"
 	case errors.Is(err, kube.ErrUnavailable):
 		status, code, message = http.StatusServiceUnavailable, "KUBERNETES_UNAVAILABLE", "kubernetes integration is disabled"
-	case errors.Is(err, kube.ErrDependency):
+	case errors.Is(err, kube.ErrRateLimited):
+		status, code, message = http.StatusServiceUnavailable, "KUBERNETES_RATE_LIMITED", "kubernetes api is busy"
+	case errors.Is(err, kube.ErrTimeout):
+		status, code, message = http.StatusGatewayTimeout, "KUBERNETES_TIMEOUT", "kubernetes api request timed out"
+	case errors.Is(err, kube.ErrUnauthorized), errors.Is(err, kube.ErrForbidden), errors.Is(err, kube.ErrDependency):
 		status, code, message = http.StatusBadGateway, "KUBERNETES_API_ERROR", "kubernetes api request failed"
 	}
-	if status >= 500 {
+	var kubeAPIError *kube.APIError
+	if status >= 500 || errors.As(err, &kubeAPIError) {
 		s.logger.Error("request failed", "error", err)
 	}
 	c.JSON(status, gin.H{"error": gin.H{

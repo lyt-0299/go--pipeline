@@ -15,8 +15,8 @@ import (
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 
-	"gitee.com/nanchu7653072/go--pipeline/internal/audit"
 	"gitee.com/nanchu7653072/go--pipeline/internal/config"
+	"gitee.com/nanchu7653072/go--pipeline/internal/event"
 	"gitee.com/nanchu7653072/go--pipeline/internal/httpapi"
 	"gitee.com/nanchu7653072/go--pipeline/internal/job"
 	"gitee.com/nanchu7653072/go--pipeline/internal/kube"
@@ -67,7 +67,7 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 		&rbac.RolePermission{},
 		&rbac.RoleScope{},
 		&node.Node{},
-		&audit.Event{},
+		&event.Outbox{},
 		&job.Job{},
 		&pipeline.Definition{},
 		&pipeline.Step{},
@@ -84,18 +84,19 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 		return nil, fmt.Errorf("seed rbac data: %w", err)
 	}
 	service := rbac.NewService(repository)
-	nodeRepository := node.NewGormRepository(db)
+	nodeRepository := event.NewNodeRepository(db)
 	nodeService := node.NewService(nodeRepository, service)
-	auditRepository := audit.NewGormRepository(db)
-	auditService := audit.NewService(auditRepository)
 	jobRepository := job.NewGormRepository(db)
 	jobService := job.NewService(jobRepository, nodeRepository, service)
-	worker := job.NewWorker(jobRepository, job.NewNodeSnapshotExecutor(nodeRepository), logger)
-	worker.Start(context.Background())
-	kubeService, err := kube.New(cfg.KubeMode, cfg.Kubeconfig)
+	kubeRunner, err := kube.New(cfg.KubeMode, cfg.Kubeconfig, cfg.KubeEnvironment)
 	if err != nil {
-		worker.Close()
+		closeDatabase(db)
 		return nil, fmt.Errorf("initialize kubernetes integration: %w", err)
+	}
+	worker := job.NewWorker(jobRepository, job.NewNodeSnapshotExecutor(nodeRepository), logger)
+	if err := worker.Start(context.Background()); err != nil {
+		closeDatabase(db)
+		return nil, fmt.Errorf("start job worker: %w", err)
 	}
 	pipelineRepository := pipeline.NewGormRepository(db)
 	pipelineService := pipeline.NewService(pipelineRepository, nodeRepository, service)
@@ -103,7 +104,7 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	pipelineWorker.Start(context.Background())
 	return &App{
 		db: db, worker: worker, pipelineWorker: pipelineWorker,
-		handler: httpapi.New(service, nodeService, auditService, jobService, kubeService, pipelineService, logger).Router(),
+		handler: httpapi.New(service, nodeService, jobService, kubeRunner, pipelineService, logger).Router(),
 	}, nil
 }
 
@@ -137,4 +138,11 @@ func ensureSQLiteDirectory(dsn string) error {
 		return fmt.Errorf("create database directory: %w", err)
 	}
 	return nil
+}
+
+func closeDatabase(db *gorm.DB) {
+	sqlDB, err := db.DB()
+	if err == nil && sqlDB != nil {
+		_ = sqlDB.Close()
+	}
 }

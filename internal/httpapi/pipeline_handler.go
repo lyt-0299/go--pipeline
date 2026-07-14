@@ -21,7 +21,6 @@ func (s *Server) createPipeline(c *gin.Context) {
 		s.writeError(c, err)
 		return
 	}
-	c.Set(auditResourceIDKey, strconv.FormatUint(uint64(item.ID), 10))
 	c.JSON(http.StatusCreated, gin.H{"data": item})
 }
 
@@ -47,7 +46,6 @@ func (s *Server) startPipelineRun(c *gin.Context) {
 		s.writeError(c, err)
 		return
 	}
-	c.Set(auditResourceIDKey, strconv.FormatUint(uint64(item.ID), 10))
 	// 和异步 Job 一样，202 只表示 Run 已持久化为 queued，不代表步骤成功。
 	c.JSON(http.StatusAccepted, gin.H{"data": item})
 }

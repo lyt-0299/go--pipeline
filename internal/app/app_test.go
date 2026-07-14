@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gitee.com/nanchu7653072/go--pipeline/internal/config"
+	"gitee.com/nanchu7653072/go--pipeline/internal/event"
 )
 
 func TestAppBootstrapsAndServesHealth(t *testing.T) {
@@ -49,8 +50,8 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 			t.Fatalf("create status=%d body=%s", response.Code, response.Body.String())
 		}
 	}
-	createNode(`{"name":"test-node-01","address":"10.0.0.1:9000","environment":"test"}`)
-	createNode(`{"name":"prod-node-01","address":"10.0.0.2:9000","environment":"prod"}`)
+	createNode(`{"cmdb_asset_id":101,"name":"test-node-01","address":"10.0.0.1:9000","environment":"test"}`)
+	createNode(`{"cmdb_asset_id":202,"name":"prod-node-01","address":"10.0.0.2:9000","environment":"prod"}`)
 
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
 	request.Header.Set("X-User-ID", "2")
@@ -75,23 +76,18 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 		t.Fatalf("denied status=%d body=%s", deniedResponse.Code, deniedResponse.Body.String())
 	}
 
-	// 两次创建应留下两条不可变审计事件；查询本身是读取动作，不重复写审计。
-	auditRequest := httptest.NewRequest(http.MethodGet, "/api/v1/audit/events?action=node.create&result=success", nil)
-	auditRequest.Header.Set("X-User-ID", "1")
-	auditResponse := httptest.NewRecorder()
-	application.Handler().ServeHTTP(auditResponse, auditRequest)
-	if auditResponse.Code != http.StatusOK || !strings.Contains(auditResponse.Body.String(), `"total":2`) {
-		t.Fatalf("audit status=%d body=%s", auditResponse.Code, auditResponse.Body.String())
+	// 只有两次成功创建产生领域事实；被权限中间件拒绝的尝试不是 node.created。
+	var outboxes []event.Outbox
+	if err := application.db.Order("id ASC").Find(&outboxes).Error; err != nil {
+		t.Fatal(err)
 	}
-
-	failedAuditRequest := httptest.NewRequest(
-		http.MethodGet, "/api/v1/audit/events?action=node.create&result=failed&actor_id=2", nil,
-	)
-	failedAuditRequest.Header.Set("X-User-ID", "1")
-	failedAuditResponse := httptest.NewRecorder()
-	application.Handler().ServeHTTP(failedAuditResponse, failedAuditRequest)
-	if failedAuditResponse.Code != http.StatusOK || !strings.Contains(failedAuditResponse.Body.String(), `"total":1`) {
-		t.Fatalf("failed audit status=%d body=%s", failedAuditResponse.Code, failedAuditResponse.Body.String())
+	if len(outboxes) != 2 {
+		t.Fatalf("outbox count=%d", len(outboxes))
+	}
+	for _, item := range outboxes {
+		if item.EventType != event.NodeCreated || item.PublishedAt != nil {
+			t.Fatalf("outbox=%#v", item)
+		}
 	}
 
 	jobRequest := httptest.NewRequest(http.MethodPost, "/api/v1/jobs", bytes.NewBufferString(
@@ -112,7 +108,8 @@ func TestViewerOnlySeesNodesInsideEnvironmentScope(t *testing.T) {
 		getResponse := httptest.NewRecorder()
 		application.Handler().ServeHTTP(getResponse, getRequest)
 		if getResponse.Code == http.StatusOK && strings.Contains(getResponse.Body.String(), `"status":"succeeded"`) {
-			if !strings.Contains(getResponse.Body.String(), `\"name\":\"test-node-01\"`) {
+			if !strings.Contains(getResponse.Body.String(), `"result":{`) ||
+				!strings.Contains(getResponse.Body.String(), `"name":"test-node-01"`) {
 				t.Fatalf("job result=%s", getResponse.Body.String())
 			}
 			break
