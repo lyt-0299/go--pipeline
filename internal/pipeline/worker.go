@@ -42,6 +42,16 @@ type Gate interface {
 	Within(context.Context, func(context.Context) error) (entered bool, err error)
 }
 
+// QueueObserver is optional so business execution does not depend on one
+// metrics implementation. queueWait measures persisted queued -> claimed.
+type QueueObserver interface {
+	QueueObserved(kind string, queueWait time.Duration, queued, running int64)
+}
+
+type QueueInspector interface {
+	CountRunStates(context.Context) (queued, running int64, err error)
+}
+
 type noopObserver struct{}
 
 func (noopObserver) StepFinished(string, string, time.Duration) {}
@@ -196,6 +206,14 @@ func WithGate(gate Gate) WorkerOption {
 	}
 }
 
+func WithConcurrency(concurrency int) WorkerOption {
+	return func(worker *Worker) {
+		if concurrency > 0 {
+			worker.concurrency = concurrency
+		}
+	}
+}
+
 type Worker struct {
 	repo           Repository
 	executor       Executor
@@ -205,6 +223,7 @@ type Worker struct {
 	pollInterval   time.Duration
 	executeTimeout time.Duration
 	finishTimeout  time.Duration
+	concurrency    int
 
 	mu      sync.Mutex
 	started bool
@@ -221,6 +240,7 @@ func NewWorker(repo Repository, executor Executor, logger *slog.Logger, options 
 		repo: repo, executor: executor, log: logger, observer: noopObserver{}, gate: noopGate{},
 		pollInterval: defaultPollInterval, executeTimeout: defaultExecuteTimeout,
 		finishTimeout: defaultFinishTimeout,
+		concurrency:   1,
 	}
 	for _, option := range options {
 		if option != nil {
@@ -245,8 +265,10 @@ func (w *Worker) Start(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	w.cancel = cancel
 	w.started = true
-	w.wg.Add(1)
-	go w.loop(ctx)
+	w.wg.Add(w.concurrency)
+	for range w.concurrency {
+		go w.loop(ctx)
+	}
 	return nil
 }
 
@@ -293,6 +315,7 @@ func (w *Worker) runWithinGate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	w.observeQueue(ctx, step.Kind, time.Since(run.CreatedAt))
 
 	executeCtx, cancelExecute := context.WithTimeout(ctx, w.executeTimeout)
 	startedAt := time.Now()
@@ -365,6 +388,23 @@ func (w *Worker) runWithinGate(ctx context.Context) error {
 		w.observeRunFinished(StatusSucceeded)
 	}
 	return nil
+}
+
+func (w *Worker) observeQueue(ctx context.Context, kind string, queueWait time.Duration) {
+	observer, ok := w.observer.(QueueObserver)
+	if !ok {
+		return
+	}
+	var queued, running int64
+	if inspector, ok := w.repo.(QueueInspector); ok {
+		var err error
+		queued, running, err = inspector.CountRunStates(ctx)
+		if err != nil {
+			w.log.Warn("inspect pipeline queue state failed", "error", err)
+			return
+		}
+	}
+	observer.QueueObserved(kind, queueWait, queued, running)
 }
 
 func (w *Worker) observeStepFinished(kind, result string, duration time.Duration) {

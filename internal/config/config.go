@@ -14,22 +14,27 @@ import (
 )
 
 type Config struct {
-	Addr            string
-	DBDSN           string
-	Level           string
-	KubeMode        string
-	Kubeconfig      string
-	KubeEnvironment string
-	PprofAddr       string
-	PprofToken      string
-	AgentToken      string
-	RedisAddr       string
-	RedisUsername   string
-	RedisPassword   string
-	RedisDB         int
-	RedisLeaseTTL   time.Duration
-	KafkaBrokers    []string
-	KafkaTopic      string
+	Addr              string
+	DBDSN             string
+	Level             string
+	KubeMode          string
+	Kubeconfig        string
+	KubeEnvironment   string
+	PprofAddr         string
+	PprofToken        string
+	WorkerConcurrency int
+	AgentToken        string
+	AgentCAFile       string
+	AgentCertFile     string
+	AgentKeyFile      string
+	AgentServerName   string
+	RedisAddr         string
+	RedisUsername     string
+	RedisPassword     string
+	RedisDB           int
+	RedisLeaseTTL     time.Duration
+	KafkaBrokers      []string
+	KafkaTopic        string
 }
 
 func Load() (Config, error) {
@@ -52,16 +57,26 @@ func Load() (Config, error) {
 		KubeEnvironment: strings.ToLower(envOrDefault("PIPELINE_KUBE_ENVIRONMENT", "test")),
 		PprofAddr:       strings.TrimSpace(os.Getenv("PIPELINE_PPROF_ADDR")),
 		// Secret 不做 TrimSpace；带空白的值应被拒绝，而不是被悄悄改成另一个 Token。
-		PprofToken:    os.Getenv("PIPELINE_PPROF_TOKEN"),
-		AgentToken:    os.Getenv("PIPELINE_AGENT_SHARED_TOKEN"),
-		RedisAddr:     strings.TrimSpace(os.Getenv("PIPELINE_REDIS_ADDR")),
-		RedisUsername: strings.TrimSpace(os.Getenv("PIPELINE_REDIS_USERNAME")),
+		PprofToken:        os.Getenv("PIPELINE_PPROF_TOKEN"),
+		WorkerConcurrency: 4,
+		AgentToken:        os.Getenv("PIPELINE_AGENT_SHARED_TOKEN"),
+		AgentCAFile:       strings.TrimSpace(os.Getenv("PIPELINE_AGENT_CA_FILE")),
+		AgentCertFile:     strings.TrimSpace(os.Getenv("PIPELINE_AGENT_CERT_FILE")),
+		AgentKeyFile:      strings.TrimSpace(os.Getenv("PIPELINE_AGENT_KEY_FILE")),
+		AgentServerName:   strings.TrimSpace(os.Getenv("PIPELINE_AGENT_SERVER_NAME")),
+		RedisAddr:         strings.TrimSpace(os.Getenv("PIPELINE_REDIS_ADDR")),
+		RedisUsername:     strings.TrimSpace(os.Getenv("PIPELINE_REDIS_USERNAME")),
 		// Password is an opaque secret. Do not trim it into a different value.
 		RedisPassword: os.Getenv("PIPELINE_REDIS_PASSWORD"),
 		RedisDB:       redisDB, RedisLeaseTTL: leaseTTL,
 		KafkaBrokers: splitNonEmpty(os.Getenv("PIPELINE_KAFKA_BROKERS")),
 		KafkaTopic:   envOrDefault("PIPELINE_KAFKA_TOPIC", "pipeline.events"),
 	}
+	workerConcurrency, err := strconv.Atoi(envOrDefault("PIPELINE_WORKER_CONCURRENCY", "4"))
+	if err != nil || workerConcurrency < 1 || workerConcurrency > 64 {
+		return Config{}, fmt.Errorf("PIPELINE_WORKER_CONCURRENCY must be an integer from 1 to 64")
+	}
+	cfg.WorkerConcurrency = workerConcurrency
 	publicAddr, err := net.ResolveTCPAddr("tcp", cfg.Addr)
 	if err != nil {
 		return Config{}, fmt.Errorf("PIPELINE_ADDR must be a valid host:port or :port: %w", err)
@@ -119,6 +134,15 @@ func Load() (Config, error) {
 	}
 	if len(cfg.KafkaBrokers) > 0 && strings.TrimSpace(cfg.KafkaTopic) == "" {
 		return Config{}, fmt.Errorf("PIPELINE_KAFKA_TOPIC is required when brokers are configured")
+	}
+	configuredTLSValues := 0
+	for _, value := range []string{cfg.AgentCAFile, cfg.AgentCertFile, cfg.AgentKeyFile, cfg.AgentServerName} {
+		if value != "" {
+			configuredTLSValues++
+		}
+	}
+	if configuredTLSValues != 0 && configuredTLSValues != 4 {
+		return Config{}, fmt.Errorf("PIPELINE_AGENT_CA_FILE, CERT_FILE, KEY_FILE and SERVER_NAME must be configured together")
 	}
 	switch cfg.Level {
 	case "debug", "info", "warn", "error":

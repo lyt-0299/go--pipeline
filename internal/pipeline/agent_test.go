@@ -3,6 +3,8 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -77,6 +79,34 @@ func TestCreateDefinitionAcceptsAgentSnapshotForScopedNode(t *testing.T) {
 	}
 	if len(definition.Steps) != 1 || definition.Steps[0].Kind != StepKindAgentSnapshot {
 		t.Fatalf("definition=%#v", definition)
+	}
+}
+
+func TestAgentUnavailableClosesRunIntoAuditableTerminalState(t *testing.T) {
+	repo := newTestRepository(t)
+	definition := Definition{Name: "agent failure", Environment: "test", Version: 1, Enabled: true, CreatedBy: 7,
+		Steps: []Step{{Position: 1, Name: "snapshot", Kind: StepKindAgentSnapshot, NodeID: 1}}}
+	if err := repo.CreateDefinition(context.Background(), &definition); err != nil {
+		t.Fatal(err)
+	}
+	run, err := repo.CreateRun(context.Background(), definition, 7, "request-agent-down")
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := NewExecutor(
+		testNodes{1: {ID: 1, Address: "127.0.0.1:19091"}}, nil,
+		WithAgentClient(&fakeAgentClient{err: agentgrpc.ErrUnavailable}),
+	)
+	worker := NewWorker(repo, executor, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := worker.runOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	finished, err := repo.GetRun(context.Background(), run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished.Status != StatusFailed || finished.Steps[0].Status != StatusFailed || finished.ErrorCode == "" {
+		t.Fatalf("agent failure must not remain running: %#v", finished)
 	}
 }
 

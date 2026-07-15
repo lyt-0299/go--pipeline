@@ -36,6 +36,16 @@ func NewGormRepository(db *gorm.DB) *GormRepository {
 	return &GormRepository{db: db, enqueueRunFinished: event.EnqueueRunFinished}
 }
 
+func (r *GormRepository) CountRunStates(ctx context.Context) (queued, running int64, err error) {
+	if err = r.db.WithContext(ctx).Model(&Run{}).Where("status = ?", StatusQueued).Count(&queued).Error; err != nil {
+		return 0, 0, fmt.Errorf("count queued pipeline runs: %w", err)
+	}
+	if err = r.db.WithContext(ctx).Model(&Run{}).Where("status = ?", StatusRunning).Count(&running).Error; err != nil {
+		return 0, 0, fmt.Errorf("count running pipeline runs: %w", err)
+	}
+	return queued, running, nil
+}
+
 func (r *GormRepository) CreateDefinition(ctx context.Context, item *Definition) error {
 	steps := append([]Step(nil), item.Steps...)
 	item.Steps = nil

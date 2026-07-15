@@ -32,6 +32,7 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 	"gitee.com/nanchu7653072/go--pipeline/internal/telemetry"
+	"google.golang.org/grpc/credentials"
 )
 
 type App struct {
@@ -76,8 +77,18 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	}
 	var agentClient *agentgrpc.Client
 	if cfg.AgentToken != "" {
+		var transportCredentials credentials.TransportCredentials
+		if cfg.AgentCAFile != "" {
+			transportCredentials, err = agentgrpc.BuildClientTLSCredentials(agentgrpc.ClientTLSFiles{
+				CAFile: cfg.AgentCAFile, CertFile: cfg.AgentCertFile, KeyFile: cfg.AgentKeyFile, ServerName: cfg.AgentServerName,
+			})
+			if err != nil {
+				closeDatabase(db)
+				return nil, fmt.Errorf("initialize agent mTLS: %w", err)
+			}
+		}
 		agentClient, err = agentgrpc.NewClient(agentgrpc.ClientConfig{
-			Token: cfg.AgentToken, Timeout: 3 * time.Second,
+			Token: cfg.AgentToken, Timeout: 3 * time.Second, TransportCredentials: transportCredentials,
 		})
 		if err != nil {
 			return fail(fmt.Errorf("initialize agent client: %w", err))
@@ -87,6 +98,7 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 
 	metrics := telemetry.New()
 	workerOptions := []pipeline.WorkerOption{pipeline.WithObserver(metrics)}
+	workerOptions = append(workerOptions, pipeline.WithConcurrency(cfg.WorkerConcurrency))
 	if cfg.RedisAddr != "" {
 		redisClient := redis.NewClient(&redis.Options{
 			Addr: cfg.RedisAddr, Username: cfg.RedisUsername, Password: cfg.RedisPassword, DB: cfg.RedisDB,

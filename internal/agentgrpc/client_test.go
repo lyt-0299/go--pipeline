@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,6 +40,8 @@ func (s *testAgentServer) Snapshot(
 		return nil, status.FromContextError(ctx.Err()).Err()
 	case "pipeline-run-97-step-1":
 		return &agentv1.SnapshotResponse{AgentId: "agent-test", Capacity: 1}, nil
+	case "pipeline-run-96-step-1":
+		return &agentv1.SnapshotResponse{AgentId: "agent-test", Hostname: strings.Repeat("x", 128<<10), Capacity: 1, ObservedAt: timestamppb.Now()}, nil
 	default:
 		return &agentv1.SnapshotResponse{
 			AgentId: "agent-test", Hostname: "host-test", AgentVersion: "stage19",
@@ -134,6 +137,9 @@ func TestSnapshotRejectsInvalidResponseAndArguments(t *testing.T) {
 	}
 	if _, err := client.Snapshot(nil, "bufnet:9091", 1, 1); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("nil context error=%v", err)
+	}
+	if _, err := client.Snapshot(context.Background(), "bufnet:9091", 96, 1); !errors.Is(err, ErrResourceExhausted) {
+		t.Fatalf("oversized response error=%v", err)
 	}
 }
 
