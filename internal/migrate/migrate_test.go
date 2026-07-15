@@ -53,12 +53,24 @@ func TestVerifyFailsBeforeMigration(t *testing.T) {
 func TestFailedMigrationDoesNotRecordVersion(t *testing.T) {
 	db := testDB(t)
 	boom := errors.New("ddl failed")
-	err := run(context.Background(), db, []migration{{version: "999_fail", up: func(*gorm.DB) error { return boom }}})
+	err := run(context.Background(), db, []migration{{version: "999_fail", descriptor: "intentional-failure-v1", up: func(*gorm.DB) error { return boom }}})
 	if !errors.Is(err, boom) {
 		t.Fatalf("error=%v", err)
 	}
 	var count int64
 	if err := db.Model(&Applied{}).Where("version = ?", "999_fail").Count(&count).Error; err != nil || count != 0 {
 		t.Fatalf("count=%d error=%v", count, err)
+	}
+}
+
+func TestRunRejectsChangedPublishedMigration(t *testing.T) {
+	db := testDB(t)
+	item := migration{version: "999_contract", descriptor: "original", up: func(*gorm.DB) error { return nil }}
+	if err := run(context.Background(), db, []migration{item}); err != nil {
+		t.Fatal(err)
+	}
+	item.descriptor = "edited-after-release"
+	if err := run(context.Background(), db, []migration{item}); err == nil {
+		t.Fatal("editing a published migration descriptor must fail")
 	}
 }
