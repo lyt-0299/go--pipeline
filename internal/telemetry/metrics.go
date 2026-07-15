@@ -26,6 +26,9 @@ type Metrics struct {
 
 	pipelineRuns         *prometheus.CounterVec
 	pipelineStepDuration *prometheus.HistogramVec
+	pipelineQueueWait    *prometheus.HistogramVec
+	pipelineQueued       prometheus.Gauge
+	pipelineRunning      prometheus.Gauge
 }
 
 func New() *Metrics {
@@ -57,10 +60,17 @@ func New() *Metrics {
 			// 否则慢步骤几乎都会只落入 +Inf，无法估算高分位延迟。
 			Buckets: prometheus.ExponentialBuckets(0.01, 2, 15),
 		}, []string{"kind", "result"}),
+		pipelineQueueWait: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: "go_pipeline", Subsystem: "pipeline", Name: "queue_wait_seconds",
+			Help:    "Time from persisted queued state until a worker claims the step.",
+			Buckets: prometheus.ExponentialBuckets(0.01, 2, 14),
+		}, []string{"kind"}),
+		pipelineQueued:  prometheus.NewGauge(prometheus.GaugeOpts{Namespace: "go_pipeline", Subsystem: "pipeline", Name: "queued_runs", Help: "Current queued pipeline runs."}),
+		pipelineRunning: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: "go_pipeline", Subsystem: "pipeline", Name: "running_runs", Help: "Current running pipeline runs."}),
 	}
 	registry.MustRegister(
 		m.httpRequests, m.httpDuration, m.httpInFlight,
-		m.pipelineRuns, m.pipelineStepDuration,
+		m.pipelineRuns, m.pipelineStepDuration, m.pipelineQueueWait, m.pipelineQueued, m.pipelineRunning,
 		// Go 运行时和进程指标帮助分辨业务变慢是否与 GC、goroutine、CPU 有关。
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
@@ -96,6 +106,12 @@ func (m *Metrics) StepFinished(kind, result string, duration time.Duration) {
 
 func (m *Metrics) RunFinished(result string) {
 	m.pipelineRuns.WithLabelValues(result).Inc()
+}
+
+func (m *Metrics) QueueObserved(kind string, queueWait time.Duration, queued, running int64) {
+	m.pipelineQueueWait.WithLabelValues(kind).Observe(queueWait.Seconds())
+	m.pipelineQueued.Set(float64(queued))
+	m.pipelineRunning.Set(float64(running))
 }
 
 // Gather 只用于单元测试精确检查指标，生产抓取走 Handler。

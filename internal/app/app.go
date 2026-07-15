@@ -79,6 +79,7 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 		pipeline.NewExecutor(nodeRepository, kubeRunner),
 		logger,
 		pipeline.WithObserver(metrics),
+		pipeline.WithConcurrency(cfg.WorkerConcurrency),
 	)
 	if err := pipelineWorker.Start(context.Background()); err != nil {
 		worker.Close()
