@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -12,19 +13,20 @@ import (
 )
 
 type Config struct {
-	Addr            string
-	DBDSN           string
-	Level           string
-	KubeMode        string
-	Kubeconfig      string
-	KubeEnvironment string
-	PprofAddr       string
-	PprofToken      string
-	AgentToken      string
-	AgentCAFile     string
-	AgentCertFile   string
-	AgentKeyFile    string
-	AgentServerName string
+	Addr              string
+	DBDSN             string
+	Level             string
+	KubeMode          string
+	Kubeconfig        string
+	KubeEnvironment   string
+	PprofAddr         string
+	PprofToken        string
+	WorkerConcurrency int
+	AgentToken        string
+	AgentCAFile       string
+	AgentCertFile     string
+	AgentKeyFile      string
+	AgentServerName   string
 }
 
 func Load() (Config, error) {
@@ -39,13 +41,19 @@ func Load() (Config, error) {
 		KubeEnvironment: strings.ToLower(envOrDefault("PIPELINE_KUBE_ENVIRONMENT", "test")),
 		PprofAddr:       strings.TrimSpace(os.Getenv("PIPELINE_PPROF_ADDR")),
 		// Secret 不做 TrimSpace；带空白的值应被拒绝，而不是被悄悄改成另一个 Token。
-		PprofToken:      os.Getenv("PIPELINE_PPROF_TOKEN"),
-		AgentToken:      os.Getenv("PIPELINE_AGENT_SHARED_TOKEN"),
-		AgentCAFile:     strings.TrimSpace(os.Getenv("PIPELINE_AGENT_CA_FILE")),
-		AgentCertFile:   strings.TrimSpace(os.Getenv("PIPELINE_AGENT_CERT_FILE")),
-		AgentKeyFile:    strings.TrimSpace(os.Getenv("PIPELINE_AGENT_KEY_FILE")),
-		AgentServerName: strings.TrimSpace(os.Getenv("PIPELINE_AGENT_SERVER_NAME")),
+		PprofToken:        os.Getenv("PIPELINE_PPROF_TOKEN"),
+		WorkerConcurrency: 4,
+		AgentToken:        os.Getenv("PIPELINE_AGENT_SHARED_TOKEN"),
+		AgentCAFile:       strings.TrimSpace(os.Getenv("PIPELINE_AGENT_CA_FILE")),
+		AgentCertFile:     strings.TrimSpace(os.Getenv("PIPELINE_AGENT_CERT_FILE")),
+		AgentKeyFile:      strings.TrimSpace(os.Getenv("PIPELINE_AGENT_KEY_FILE")),
+		AgentServerName:   strings.TrimSpace(os.Getenv("PIPELINE_AGENT_SERVER_NAME")),
 	}
+	workerConcurrency, err := strconv.Atoi(envOrDefault("PIPELINE_WORKER_CONCURRENCY", "4"))
+	if err != nil || workerConcurrency < 1 || workerConcurrency > 64 {
+		return Config{}, fmt.Errorf("PIPELINE_WORKER_CONCURRENCY must be an integer from 1 to 64")
+	}
+	cfg.WorkerConcurrency = workerConcurrency
 	publicAddr, err := net.ResolveTCPAddr("tcp", cfg.Addr)
 	if err != nil {
 		return Config{}, fmt.Errorf("PIPELINE_ADDR must be a valid host:port or :port: %w", err)

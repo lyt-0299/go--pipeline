@@ -2,7 +2,9 @@ package migrate
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -17,27 +19,29 @@ import (
 
 type Applied struct {
 	Version   string    `gorm:"primaryKey;size:64"`
+	Checksum  string    `gorm:"size:64;not null"`
 	AppliedAt time.Time `gorm:"not null"`
 }
 
 func (Applied) TableName() string { return "schema_migrations" }
 
 type migration struct {
-	version string
-	up      func(*gorm.DB) error
+	version    string
+	descriptor string
+	up         func(*gorm.DB) error
 }
 
 var migrations = []migration{
-	{version: "001_rbac", up: func(tx *gorm.DB) error {
+	{version: "001_rbac", descriptor: "rbac-v1:roles,permissions,user_roles,role_permissions,role_scopes,seed", up: func(tx *gorm.DB) error {
 		if err := tx.AutoMigrate(&rbac.Role{}, &rbac.Permission{}, &rbac.UserRole{}, &rbac.RolePermission{}, &rbac.RoleScope{}); err != nil {
 			return err
 		}
 		return rbac.NewGormRepository(tx).Seed(tx.Statement.Context)
 	}},
-	{version: "002_nodes_outbox_jobs", up: func(tx *gorm.DB) error {
+	{version: "002_nodes_outbox_jobs", descriptor: "nodes-outbox-jobs-v1", up: func(tx *gorm.DB) error {
 		return tx.AutoMigrate(&node.Node{}, &event.Outbox{}, &job.Job{})
 	}},
-	{version: "003_pipelines", up: func(tx *gorm.DB) error {
+	{version: "003_pipelines", descriptor: "pipelines-v1:definitions,steps,runs,run_steps", up: func(tx *gorm.DB) error {
 		return tx.AutoMigrate(&pipeline.Definition{}, &pipeline.Step{}, &pipeline.Run{}, &pipeline.RunStep{})
 	}},
 }
@@ -48,6 +52,10 @@ func ExpectedVersions() []string {
 		versions = append(versions, item.version)
 	}
 	return versions
+}
+
+func migrationChecksum(item migration) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(item.version+"\x00"+item.descriptor)))
 }
 
 // Run applies each missing version in order. The migration body and its
@@ -62,17 +70,20 @@ func run(ctx context.Context, db *gorm.DB, items []migration) error {
 	}
 	for _, item := range items {
 		if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			var count int64
-			if err := tx.Model(&Applied{}).Where("version = ?", item.version).Count(&count).Error; err != nil {
-				return err
-			}
-			if count > 0 {
+			var applied Applied
+			err := tx.Where("version = ?", item.version).First(&applied).Error
+			switch {
+			case err == nil && applied.Checksum != migrationChecksum(item):
+				return fmt.Errorf("published migration %s checksum changed", item.version)
+			case err == nil:
 				return nil
+			case !errors.Is(err, gorm.ErrRecordNotFound):
+				return err
 			}
 			if err := item.up(tx); err != nil {
 				return err
 			}
-			return tx.Create(&Applied{Version: item.version, AppliedAt: time.Now().UTC()}).Error
+			return tx.Create(&Applied{Version: item.version, Checksum: migrationChecksum(item), AppliedAt: time.Now().UTC()}).Error
 		}); err != nil {
 			return fmt.Errorf("apply migration %s: %w", item.version, err)
 		}
@@ -96,14 +107,16 @@ func VerifySQL(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("migration history is unavailable: %w", err)
 	}
 	for _, version := range ExpectedVersions() {
-		var count int
+		var checksum string
 		if err := db.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM schema_migrations WHERE version = ?", version,
-		).Scan(&count); err != nil {
+			"SELECT checksum FROM schema_migrations WHERE version = ?", version,
+		).Scan(&checksum); err != nil {
 			return fmt.Errorf("read migration %s: %w", version, err)
 		}
-		if count != 1 {
-			return fmt.Errorf("required migration %s is not applied", version)
+		for _, item := range migrations {
+			if item.version == version && checksum != migrationChecksum(item) {
+				return fmt.Errorf("required migration %s checksum mismatch", version)
+			}
 		}
 	}
 	return nil
