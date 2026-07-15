@@ -29,6 +29,7 @@ import (
 	"gitee.com/nanchu7653072/go--pipeline/internal/pipeline"
 	"gitee.com/nanchu7653072/go--pipeline/internal/rbac"
 	"gitee.com/nanchu7653072/go--pipeline/internal/telemetry"
+	"google.golang.org/grpc/credentials"
 )
 
 type App struct {
@@ -68,8 +69,18 @@ func New(cfg config.Config, logger *slog.Logger) (*App, error) {
 	}
 	var agentClient *agentgrpc.Client
 	if cfg.AgentToken != "" {
+		var transportCredentials credentials.TransportCredentials
+		if cfg.AgentCAFile != "" {
+			transportCredentials, err = agentgrpc.BuildClientTLSCredentials(agentgrpc.ClientTLSFiles{
+				CAFile: cfg.AgentCAFile, CertFile: cfg.AgentCertFile, KeyFile: cfg.AgentKeyFile, ServerName: cfg.AgentServerName,
+			})
+			if err != nil {
+				closeDatabase(db)
+				return nil, fmt.Errorf("initialize agent mTLS: %w", err)
+			}
+		}
 		agentClient, err = agentgrpc.NewClient(agentgrpc.ClientConfig{
-			Token: cfg.AgentToken, Timeout: 3 * time.Second,
+			Token: cfg.AgentToken, Timeout: 3 * time.Second, TransportCredentials: transportCredentials,
 		})
 		if err != nil {
 			closeDatabase(db)

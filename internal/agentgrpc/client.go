@@ -21,16 +21,19 @@ import (
 )
 
 var (
-	ErrInvalidArgument = errors.New("invalid agent client argument")
-	ErrUnauthenticated = errors.New("agent authentication failed")
-	ErrUnavailable     = errors.New("agent unavailable")
-	ErrInvalidResponse = errors.New("invalid agent response")
+	ErrInvalidArgument   = errors.New("invalid agent client argument")
+	ErrUnauthenticated   = errors.New("agent authentication failed")
+	ErrPermissionDenied  = errors.New("agent permission denied")
+	ErrResourceExhausted = errors.New("agent resource exhausted")
+	ErrUnavailable       = errors.New("agent unavailable")
+	ErrInvalidResponse   = errors.New("invalid agent response")
 )
 
 type ClientConfig struct {
-	Token                string
-	Timeout              time.Duration
-	TransportCredentials credentials.TransportCredentials
+	Token                 string
+	Timeout               time.Duration
+	TransportCredentials  credentials.TransportCredentials
+	MaxReceiveMessageSize int
 }
 
 // Snapshot is the control-plane DTO. Generated protobuf messages remain at
@@ -68,7 +71,17 @@ func NewClient(cfg ClientConfig, options ...grpc.DialOption) (*Client, error) {
 		// isolated classroom network. Production injects TLS/mTLS here.
 		transportCredentials = insecure.NewCredentials()
 	}
-	base := []grpc.DialOption{grpc.WithTransportCredentials(transportCredentials)}
+	maxReceiveMessageSize := cfg.MaxReceiveMessageSize
+	if maxReceiveMessageSize == 0 {
+		maxReceiveMessageSize = 64 << 10
+	}
+	if maxReceiveMessageSize < 1024 {
+		return nil, fmt.Errorf("%w: max receive message size is too small", ErrInvalidArgument)
+	}
+	base := []grpc.DialOption{
+		grpc.WithTransportCredentials(transportCredentials),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxReceiveMessageSize)),
+	}
 	return &Client{
 		token: cfg.Token, timeout: cfg.Timeout,
 		dialOptions: append(base, options...),
@@ -175,6 +188,10 @@ func mapRPCError(err error) error {
 		return fmt.Errorf("%w: snapshot rpc: %w", ErrUnavailable, context.DeadlineExceeded)
 	case codes.Unauthenticated:
 		return fmt.Errorf("%w: snapshot rpc", ErrUnauthenticated)
+	case codes.PermissionDenied:
+		return fmt.Errorf("%w: snapshot rpc", ErrPermissionDenied)
+	case codes.ResourceExhausted:
+		return fmt.Errorf("%w: snapshot rpc", ErrResourceExhausted)
 	case codes.InvalidArgument:
 		return fmt.Errorf("%w: snapshot rpc", ErrInvalidArgument)
 	default:

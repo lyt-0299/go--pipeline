@@ -21,6 +21,10 @@ type Config struct {
 	PprofAddr       string
 	PprofToken      string
 	AgentToken      string
+	AgentCAFile     string
+	AgentCertFile   string
+	AgentKeyFile    string
+	AgentServerName string
 }
 
 func Load() (Config, error) {
@@ -35,8 +39,12 @@ func Load() (Config, error) {
 		KubeEnvironment: strings.ToLower(envOrDefault("PIPELINE_KUBE_ENVIRONMENT", "test")),
 		PprofAddr:       strings.TrimSpace(os.Getenv("PIPELINE_PPROF_ADDR")),
 		// Secret 不做 TrimSpace；带空白的值应被拒绝，而不是被悄悄改成另一个 Token。
-		PprofToken: os.Getenv("PIPELINE_PPROF_TOKEN"),
-		AgentToken: os.Getenv("PIPELINE_AGENT_SHARED_TOKEN"),
+		PprofToken:      os.Getenv("PIPELINE_PPROF_TOKEN"),
+		AgentToken:      os.Getenv("PIPELINE_AGENT_SHARED_TOKEN"),
+		AgentCAFile:     strings.TrimSpace(os.Getenv("PIPELINE_AGENT_CA_FILE")),
+		AgentCertFile:   strings.TrimSpace(os.Getenv("PIPELINE_AGENT_CERT_FILE")),
+		AgentKeyFile:    strings.TrimSpace(os.Getenv("PIPELINE_AGENT_KEY_FILE")),
+		AgentServerName: strings.TrimSpace(os.Getenv("PIPELINE_AGENT_SERVER_NAME")),
 	}
 	publicAddr, err := net.ResolveTCPAddr("tcp", cfg.Addr)
 	if err != nil {
@@ -72,6 +80,15 @@ func Load() (Config, error) {
 		if strings.IndexFunc(cfg.AgentToken, unicode.IsSpace) >= 0 {
 			return Config{}, fmt.Errorf("PIPELINE_AGENT_SHARED_TOKEN must not contain whitespace")
 		}
+	}
+	configuredTLSValues := 0
+	for _, value := range []string{cfg.AgentCAFile, cfg.AgentCertFile, cfg.AgentKeyFile, cfg.AgentServerName} {
+		if value != "" {
+			configuredTLSValues++
+		}
+	}
+	if configuredTLSValues != 0 && configuredTLSValues != 4 {
+		return Config{}, fmt.Errorf("PIPELINE_AGENT_CA_FILE, CERT_FILE, KEY_FILE and SERVER_NAME must be configured together")
 	}
 	switch cfg.Level {
 	case "debug", "info", "warn", "error":
